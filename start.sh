@@ -27,6 +27,9 @@ esac
   cksum "out/$M.macho" out/monitor-stub.macho
   host_usb_list
 } > "$L/mac.txt" 2>&1
+if [ "$HOST" = linux ] && ! host_has_dfu; then
+  echo "put the phone in DFU mode now: hold side and volume down for 10 seconds. Then let go of side and keep volume down for 10 more seconds. iPad: Home and Power"
+fi
 host_has_dfu || host_root env PALERA1N_BYPASS_PASSCODE_CHECK=1 ./palera1n -D || exit 1
 cd remote_boot || exit 1
 ls cache/RestoreDeviceTree_* >/dev/null 2>&1 || host_root ./remoteboot.sh prep || exit 1

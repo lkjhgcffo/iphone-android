@@ -6,7 +6,7 @@ Real Android 17 on old iPhones. It runs on the phone itself. It is not an emulat
 
 The phone boots with the checkm8 bootrom exploit. A Mac sends Linux to the phone over the cable on every boot. Android lives on the phone storage. iOS is replaced. Nothing is changed inside the phone hardware.
 
-A Linux computer can build everything too. Starting the phone from Linux is **experimental**: it is not tested on a real phone yet. See [Linux (experimental)](#linux-experimental).
+A Linux computer works too. It builds everything and starts the phone. This was tested on a real computer with Linux Mint 22.3 and a real phone. See [Linux (experimental)](#linux-experimental).
 
 ```mermaid
 flowchart TD
@@ -302,13 +302,14 @@ Every start saves its logs in a zip file. Terminal shows its name at the end. Th
 
 ## Linux (experimental)
 
-> **Experimental.** On Linux the build (steps 1 to 4) is tested on Debian 13. **Starting a phone from Linux is not tested on a real phone yet.** It was tested only with a simulated phone. A Mac is still the tested way. If you try Linux please open an issue with the logs zip, also when it works.
+> **Tested on a real computer and a real phone.** Linux Mint 22.3 on an x86_64 laptop: steps 1 to 4 and starting Android with the GPU. The build also works on Debian 13. Step 5 (the first install on the phone) was not tested from Linux yet. A Mac is still the main way. If you try Linux please open an issue with the logs zip. Also when it works.
 
 ### What you need
 
-- **Debian 13** on an **x86_64** computer. Other distributions should work with the same tools but are not tested. Ubuntu 24.04 is too old: Mesa needs Meson 1.4 or newer.
-- About 25 GB of free space. A fresh build used 19 GB: 8 GB in `~/iphone-android`, 9 GB for the kernel in `~/.cache/iphone-android` and 2 GB for Rust. Set `IA_BUILD` to put the kernel somewhere else.
-- `sudo`. Starting the phone needs root for the USB device. `start.sh` asks for your password through `sudo`.
+- **Linux Mint 22.3** or **Debian 13** on an **x86_64** computer.
+- 4 GB of memory is enough. Step 3 takes about 1.5 hours on a slow laptop.
+- About 25 GB of free space. A fresh build used 19 GB: 8 GB in `~/iphone-android` and 9 GB for the kernel in `~/.cache/iphone-android` and 2 GB for Rust. Set `IA_BUILD` to put the kernel somewhere else.
+- Your Linux password. Starting the phone needs root for the USB device. `start.sh` asks for it through `sudo`.
 - **arm64 Linux:** Google makes the Android NDK only for x86_64. So step 3 cannot build the GPU driver there. Everything else is the same.
 
 ### Install on Linux
@@ -318,7 +319,7 @@ Every gray box is one command. Run it in a terminal.
 **L.1** Install the tools:
 
 ```
-sudo apt-get install git python3 make gcc clang lld llvm curl unzip xxd perl rustup pkg-config flex bison bc libssl-dev libelf-dev libusb-1.0-0-dev cpio lz4 file e2fsprogs erofs-utils mkbootimg irecovery usbutils meson ninja-build python3-venv netcat-openbsd sudo zip iproute2 gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+sudo apt-get install git python3 make gcc clang lld llvm curl unzip xxd perl rustup pkg-config flex bison bc libssl-dev libelf-dev libusb-1.0-0-dev cpio lz4 file e2fsprogs erofs-utils mkbootimg irecovery usbutils meson ninja-build python3-venv netcat-openbsd sudo zip iproute2 autoconf automake libtool libplist-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross
 ```
 
 On an arm64 computer leave out the last two.
@@ -333,13 +334,13 @@ git clone https://github.com/lkjhgcffo/iphone-android ~/iphone-android
 cd ~/iphone-android
 ```
 
-**L.3** Set up. This is step 1 for Linux. It checks the tools and says which ones are missing. It downloads ipsw and palera1n and checks them. It builds remote_boot. There is no small Linux computer inside like on the Mac: the build runs on your computer.
+**L.3** Set up. It checks the tools and says which ones are missing. It downloads ipsw and palera1n and checks them. On Linux Mint the Meson and irecovery from apt are too old: it puts newer ones into `bin/` by itself. This takes a few minutes. The end says `setup done`.
 
 ```
 sh steps/1-setup-linux.sh
 ```
 
-**Steps 2 to 4** are the same commands as on the Mac:
+**Steps 2 to 4** are the same as on the Mac:
 
 ```
 sh steps/2-get-apple-files.sh
@@ -353,11 +354,11 @@ sh steps/3-build.sh
 sh steps/4-get-android.sh
 ```
 
-Step 3 also downloads the Android NDK r30 from Google (740 MB) into `ndk/` and checks it. The NDK comes under [Google's terms](https://developer.android.com/ndk/downloads). If you have NDK r30 already, set `ANDROID_NDK` to its folder before step 3, for example `export ANDROID_NDK=~/Android/Sdk/ndk/30.0.16248370`. Step 4 asks once for your password: it uses `sudo` to build the ramdisk.
+Step 2 ends with `apple files done`. Step 3 ends with `build done`. Step 4 asks once for your password and ends with `android done`. Step 3 also downloads the Android NDK r30 from Google (740 MB) into `ndk/`. The NDK comes under [Google's terms](https://developer.android.com/ndk/downloads). If you have NDK r30 already set `ANDROID_NDK` to its folder before step 3. For example `export ANDROID_NDK=~/Android/Sdk/ndk/30.0.16248370`.
 
 **Step 5** is like on the Mac with these differences:
 
-- **5.1** `start.sh` says `sudo may ask for your password`. Type your Linux password. Nothing shows while you type.
+- **5.1** `start.sh` says `sudo may ask for your password`. Type your Linux password. Nothing shows while you type. Linux does not show the timer. Put the phone in DFU mode yourself when the terminal says `Waiting for devices`.
 - **5.2** Your computer needs the address `172.16.42.2`. The small Linux on the phone gives it out by itself. NetworkManager takes it. If `python3 -m http.server` says `Cannot assign requested address` run `python3 tools/ip8.py hint` in `~/iphone-android`. It shows the commands to type.
 - **5.3** `nc 172.16.42.1 23` is the same.
 - **5.4** Run it without `limactl`:
@@ -368,7 +369,22 @@ sh tools/mkgpt.sh SIZE
 
 ### Start Android from Linux
 
-The same commands as on the Mac: `sh start.sh` for the first start, then `sh start.sh android-gpu`. Every start may ask for your password. If the phone's USB network does not come up `start.sh` shows what to type, for example `sudo ip link set enx020000000002 up`.
+```
+cd ~/iphone-android
+```
+
+```
+sh start.sh android-gpu
+```
+
+For the first start use `sh start.sh` like on the Mac. Then:
+
+1. Type your Linux password if it asks.
+2. Wait for `Waiting for devices`. Linux does not show a timer.
+3. Hold **side + volume down** for 10 seconds.
+4. Let go of **side**. Keep holding **volume down** for 10 more seconds.
+
+The phone screen stays black. The terminal goes on by itself and ends with `Android is ready`. If the phone's USB network does not come up `start.sh` shows what to type. For example `sudo ip link set enx020000000002 up`.
 
 ### Update on Linux
 
@@ -378,14 +394,15 @@ The same as on the Mac. `sh steps/update.sh` runs on your computer.
 
 | Problem | What to do |
 | --- | --- |
-| `1-setup-linux.sh` says `missing:` | Install the packages it lists. On Debian 13 the command from L.1 has them all. |
-| `missing: meson>=1.4` | Your Meson is too old for Mesa. Use Debian 13 or install a newer Meson. |
+| `1-setup-linux.sh` says `missing:` | Install the packages it lists. The command from L.1 has them all. |
 | `ensurepip is not available` or `missing: python3-venv` | `sudo apt-get install python3-venv` |
-| `Android NDK not found` | On x86_64 step 3 downloads it. If you set `ANDROID_NDK` it must be the folder of NDK r30, with `toolchains` inside. On arm64 there is no NDK for Linux. |
+| `Waiting for devices` and nothing happens | Put the phone in DFU mode with the buttons. See [Start Android from Linux](#start-android-from-linux). |
+| `no files found matching ^Firmware/dfu/iBSS` | Your irecovery is too old. Run `sh steps/1-setup-linux.sh` again. Then start again. The phone can stay in DFU mode. |
+| `Android NDK not found` | On x86_64 step 3 downloads it. If you set `ANDROID_NDK` it must be the folder of NDK r30 with `toolchains` inside. On arm64 there is no NDK for Linux. |
 | `sha256sum: WARNING: 1 computed checksum did NOT match` | The download is broken. Run the step again. It downloads again. |
-| `Please run as root` | Start with `sh start.sh`, not `remoteboot.sh`. `start.sh` uses `sudo` for it. |
+| `Please run as root` | Start with `sh start.sh` and not `remoteboot.sh`. `start.sh` uses `sudo` for it. |
 | The terminal shows `the phone is on USB but its network ... is not up` | Type the commands it shows. If NetworkManager takes it down again run the `nmcli` command it shows too. |
-| DFU never shows up | `lsusb -d 05ac:1227` shows a phone in DFU mode. Put the phone in DFU mode yourself before `sh start.sh`: then it does not need palera1n. Try another USB port and cable. checkm8 does not work with every USB controller. |
+| DFU never shows up | `lsusb -d 05ac:1227` shows a phone in DFU mode. Try another USB port and cable. checkm8 does not work with every USB controller. |
 | Files in `remote_boot` belong to root | `sudo chown -R $USER: remote_boot` |
 | It worked or it did not work | Please open an issue with the logs zip. Linux needs testers. |
 
