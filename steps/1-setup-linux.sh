@@ -18,27 +18,39 @@ if [ "$(uname -m)" = aarch64 ]; then X=; else X=aarch64-linux-gnu-; fi
 M=
 for t in git python3 make gcc clang ld.lld llvm-strip curl tar unzip xxd perl rustup pkg-config \
          flex bison bc cpio lz4 gzip file realpath truncate sha256sum sudo \
-         mkfs.erofs mkfs.ext4 unpack_bootimg irecovery lsusb meson ninja ${X}gcc zip script ip nc; do
+         mkfs.erofs mkfs.ext4 unpack_bootimg lsusb ninja ${X}gcc zip script ip nc; do
   command -v "$t" >/dev/null 2>&1 || M="$M $t"
 done
+# remote_boot reads PRODUCT and MODEL from irecovery -q: irecovery 1.1 (Ubuntu 24.04
+# and Linux Mint 22) does not print them, so a newer one is built into bin/
+irec_ok() {
+  V=$(irecovery -V 2>/dev/null | awk '{print $NF}')
+  case "$V" in [0-9]*.[0-9]*) ;; *) return 1 ;; esac
+  [ "$(printf '1.2.0\n%s\n' "$V" | sort -V | head -1)" = 1.2.0 ]
+}
+IREC=
+if ! irec_ok; then
+  IREC=1
+  for t in autoreconf automake libtoolize; do
+    command -v "$t" >/dev/null 2>&1 || M="$M $t"
+  done
+  pkg-config --exists libplist-2.0 2>/dev/null || M="$M libplist(headers)"
+fi
 for p in libusb-1.0 libelf openssl; do
   pkg-config --exists "$p" 2>/dev/null || M="$M $p(headers)"
 done
 # the GPU build (tools/build-mesa.sh) makes a Python venv and needs Meson 1.4 or newer
 python3 -c 'import ensurepip, venv' 2>/dev/null || M="$M python3-venv"
-if command -v meson >/dev/null 2>&1; then
-  V=$(meson --version)
-  [ "$(printf '1.4.0\n%s\n' "$V" | sort -V | head -1)" = 1.4.0 ] || M="$M meson>=1.4(found $V)"
-fi
 if command -v "${X}gcc" >/dev/null 2>&1; then
   printf 'int main(void){return 0;}\n' | "${X}gcc" -static -x c - -o /dev/null 2>/dev/null || M="$M ${X}libc(static)"
 fi
 if [ -n "$M" ]; then
   echo "missing:$M"
-  echo "Debian 13 (the tested system):"
+  echo "Debian 13 or Linux Mint 22:"
   echo "  sudo apt-get install git python3 make gcc clang lld llvm curl unzip xxd perl rustup pkg-config \\"
   echo "    flex bison bc libssl-dev libelf-dev libusb-1.0-0-dev cpio lz4 file e2fsprogs erofs-utils \\"
-  echo "    mkbootimg irecovery usbutils meson ninja-build python3-venv netcat-openbsd sudo zip iproute2${X:+ gcc-aarch64-linux-gnu libc6-dev-arm64-cross}"
+  echo "    mkbootimg irecovery usbutils meson ninja-build python3-venv netcat-openbsd sudo zip iproute2 \\"
+  echo "    autoconf automake libtool libplist-dev${X:+ gcc-aarch64-linux-gnu libc6-dev-arm64-cross}"
   echo "other distributions: the packages that provide the commands above (not tested)"
   exit 1
 fi
@@ -65,6 +77,32 @@ if [ ! -x palera1n ]; then
   echo "$S  palera1n.part" | sha256sum -c -
   chmod +x palera1n.part
   mv palera1n.part palera1n
+fi
+# Mesa needs Meson 1.4 or newer: an older one is replaced by one in bin/
+meson_ok() {
+  V=$(meson --version 2>/dev/null) || return 1
+  [ "$(printf '1.4.0\n%s\n' "$V" | sort -V | head -1)" = 1.4.0 ]
+}
+if ! meson_ok; then
+  echo "Meson 1.4 or newer is needed: installing it into bin/"
+  rm -rf bin/meson-venv bin/meson
+  python3 -m venv bin/meson-venv
+  bin/meson-venv/bin/pip install -q 'meson>=1.4'
+  ln -s meson-venv/bin/meson bin/meson
+  meson_ok || { echo "could not install Meson 1.4"; exit 1; }
+fi
+if [ -n "$IREC" ]; then
+  echo "irecovery 1.2 or newer is needed: building it into bin/"
+  R=$(pwd)/bin/irecovery-src
+  rm -rf "$R" bin/irecovery
+  mkdir -p "$R"
+  git clone -q --branch 1.3.3 https://github.com/libimobiledevice/libimobiledevice-glue "$R/glue"
+  git clone -q --branch 1.4.0 https://github.com/libimobiledevice/libirecovery "$R/irec"
+  (cd "$R/glue" && ./autogen.sh --prefix="$R/p" --disable-shared --enable-static >/dev/null && make -j"$(host_ncpu)" install >/dev/null)
+  (cd "$R/irec" && PKG_CONFIG_PATH="$R/p/lib/pkgconfig" ./autogen.sh --prefix="$R/p" --disable-shared --enable-static --without-udev >/dev/null && make -j"$(host_ncpu)" >/dev/null)
+  cp "$R/irec/tools/irecovery" bin/irecovery
+  rm -rf "$R"
+  irec_ok || { echo "could not build irecovery 1.2"; exit 1; }
 fi
 # the GPU part of step 3 needs the Android NDK, which Google makes for x86_64 only
 [ "$(uname -m)" = x86_64 ] || [ -n "$ANDROID_NDK" ] || echo "note: on $(uname -m) step 3 cannot build the GPU driver (no Android NDK for this computer)"
