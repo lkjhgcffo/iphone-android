@@ -220,6 +220,10 @@ dd if=/tmp/md.img of=/dev/nvme0n1p2 bs=4096 conv=fsync
 ```
 
 ```
+dd if=/dev/zero of=/dev/nvme0n1p4 bs=1048576 count=16 conv=fsync
+```
+
+```
 sync
 ```
 
@@ -227,7 +231,7 @@ Done. You can close all windows.
 
 > **Warning.** Only ever write to `nvme0n1` like above. Never write to `nvme0n2` up to `nvme0n7`. They hold the phone's own firmware.
 
-**iPad mini 4:** in 5.1 run `sh start.sh linux-mini4`. In step 5 write to `asp0n1` instead of `nvme0n1` (size from `/sys/block/asp0n1/size` and partitions `asp0n1p2` and `asp0n1p3`). For DFU hold **Home + Power**.
+**iPad mini 4:** in 5.1 run `sh start.sh linux-mini4`. In step 5 write to `asp0n1` instead of `nvme0n1` (size from `/sys/block/asp0n1/size` and partitions `asp0n1p2` and `asp0n1p3` and `asp0n1p4`). For DFU hold **Home + Power**.
 
 ## Start Android
 
