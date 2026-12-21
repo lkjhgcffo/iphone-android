@@ -25,6 +25,7 @@ flowchart TD
 - [Install](#install)
 - [Start Android](#start-android)
 - [Update](#update)
+- [Start from another Mac](#start-from-another-mac)
 - [Help](#help)
 - [Linux (experimental)](#linux-experimental)
 - [Project layout](#project-layout)
@@ -61,6 +62,7 @@ flowchart TD
 | Flashlight | Yes | Should work. Not tested yet. | - | - |
 | Battery percent | Yes | Should work. Not tested yet. | - | - |
 | Charging | Yes. Tested near full on a Mac cable. | Should work. Not tested yet. | - | - |
+| Sleep with the screen off | Yes. Wi-Fi stays on. The side button wakes it. | Should work. Not tested yet. | - | - |
 | Sound | No | No | - | - |
 | Screen brightness | No | No | - | - |
 | Home button | No | No | - | - |
@@ -286,6 +288,48 @@ sh steps/update.sh
 ```
 
 Then run `sh start.sh logs` once and do the DFU buttons. It copies the new files to the phone. Then do a first start again (see above).
+
+## Start from another Mac
+
+Use this when one Mac can build but cannot start the phone. Some Apple Silicon Macs fail at checkm8 with A11 phones. An older Intel Mac with macOS Big Sur can start the phone but cannot build. So build on the first Mac and start from the second one.
+
+**On the Mac that builds.** Do steps 1 to 4 first. Then:
+
+```
+cd ~/iphone-android
+```
+
+```
+sh steps/pack-start.sh
+```
+
+It makes `start-files.tar` (about 300 MB). For a first install (step 5) run `sh steps/pack-start.sh all` instead. That one is about 8 GB. A USB drive for it must be exFAT or APFS. FAT32 cannot hold it. Copy the file to the other Mac with AirDrop or a USB drive. Put it in Downloads.
+
+**On the Mac that starts the phone.** Install Homebrew or MacPorts first like in step 1.1. On Big Sur use MacPorts. Then run these one by one:
+
+```
+xcode-select --install
+```
+
+```
+git clone https://github.com/lkjhgcffo/iphone-android ~/iphone-android
+```
+
+```
+cd ~/iphone-android
+```
+
+```
+tar -xf ~/Downloads/start-files.tar
+```
+
+```
+sh steps/1-setup-mac.sh start
+```
+
+Then start Android like in [Start Android](#start-android). For step 5 on this Mac use `sh tools/mkgpt.sh SIZE` instead of the `limactl` command in 5.4. After an update on the first Mac make a new `start-files.tar` and unpack it again.
+
+If palera1n does not run on this Mac put the phone in DFU mode by hand first. Then run the start command. It skips palera1n when the phone is already in DFU mode.
 
 ## Help
 
