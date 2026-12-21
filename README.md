@@ -331,6 +331,32 @@ Then start Android like in [Start Android](#start-android). For step 5 on this M
 
 If palera1n does not run on this Mac put the phone in DFU mode by hand first. Then run the start command. It skips palera1n when the phone is already in DFU mode.
 
+### Build on macOS Big Sur (Intel)
+
+Not tested yet. Big Sur cannot run the newest Lima. So this way uses Lima 1.2.1 with QEMU and builds everything inside a Linux VM with the Linux steps. You need MacPorts and about 40 GB of free space. Run these one by one:
+
+```
+xcode-select --install
+```
+
+```
+git clone https://github.com/lkjhgcffo/iphone-android ~/iphone-android
+```
+
+```
+cd ~/iphone-android
+```
+
+```
+sh steps/bigsur.sh setup
+```
+
+```
+sh steps/bigsur.sh build
+```
+
+The build takes a few hours on an old Mac. Then start Android like in [Start Android](#start-android). For a first install (step 5) run `sh steps/bigsur.sh build all` and use `sh tools/mkgpt.sh SIZE` in 5.4. After an update run `sh steps/bigsur.sh build` again.
+
 ## Help
 
 | Problem | What to do |

@@ -45,6 +45,7 @@ if [ "$1" = start ]; then
   . tools/env.sh
   get_ipsw
   get_palera1n
+  [ -d remote_boot ] && git -C remote_boot submodule foreach --recursive git clean -fdxq
   get_remote_boot
   echo "setup done"
   exit 0
