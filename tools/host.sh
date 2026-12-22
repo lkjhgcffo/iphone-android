@@ -44,6 +44,24 @@ host_has_dfu() {
   host_usb_list | grep -q "DFU Mode"
 }
 
+# the chip of the device in DFU mode, like 8015
+host_dfu_chip() {
+  if [ "$HOST" = linux ]; then
+    cat /sys/bus/usb/devices/*/serial 2>/dev/null
+  else
+    ioreg -p IOUSB -l -w0
+  fi | grep -o 'CPID:[0-9A-Fa-f]*' | head -1 | cut -d: -f2
+}
+
+# true when a phone is in recovery mode (05ac:1280 to 1283)
+host_has_recovery() {
+  if [ "$HOST" = linux ]; then
+    lsusb -d 05ac: 2>/dev/null | grep -q '05ac:128[0-3]'
+    return
+  fi
+  host_usb_list | grep -q "Recovery Mode"
+}
+
 # host_record FILE COMMAND [ARG...]: runs the command and keeps a copy of
 # everything on the terminal in FILE
 host_record() {

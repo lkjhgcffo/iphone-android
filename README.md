@@ -363,6 +363,7 @@ The build takes a few hours on an old Mac. Then start Android like in [Start And
 | --- | --- |
 | DFU never shows up | Try another cable. USB-A to Lightning through an adapter works best. |
 | Finder says the iPhone needs an update or restore | Press **Cancel**. Never press Update or Restore unless you want iOS back. |
+| `the phone is still in recovery mode` | The kernel did not start. Hold side and volume down until the screen turns off. Then start again. If it happens again send the zip from `logs`. |
 | Stuck after `DFU mode device disconnected` | Unplug the cable from the iPhone and plug it back in. |
 | The screen shows a kernel panic | Take a photo and open an issue. |
 | Android does not start | Run `sh start.sh logs` and do the DFU buttons. Open an issue and attach the zip it shows. |

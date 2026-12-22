@@ -31,11 +31,35 @@ if [ "$HOST" = linux ] && ! host_has_dfu; then
   echo "put the phone in DFU mode now: hold side and volume down for 10 seconds. Then let go of side and keep volume down for 10 more seconds. iPad: Home and Power"
 fi
 host_has_dfu || host_root env PALERA1N_BYPASS_PASSCODE_CHECK=1 ./palera1n -D || exit 1
+case "$P" in
+  logs*)
+    case "$(host_dfu_chip)" in
+      7000) M=linux-mini4 ;;
+      8015) M=linux ;;
+    esac
+    ;;
+esac
 cd remote_boot || exit 1
 ls cache/RestoreDeviceTree_* >/dev/null 2>&1 || host_root ./remoteboot.sh prep || exit 1
 host_unroot cache
+V=$(ipsw version 2>/dev/null | sed -n 's/.*3\.1\.\([0-9][0-9]*\).*/\1/p' | head -1)
+if [ -n "$V" ] && [ "$V" -lt 719 ]; then
+  sed 's/--type rkrn --compress lzss/--type rkrn --compress none/' remoteboot.sh > remoteboot.tmp
+  cat remoteboot.tmp > remoteboot.sh
+  rm remoteboot.tmp
+fi
 host_root ./remoteboot.sh boot "../out/$M.macho" ../out/monitor-stub.macho
 cd ..
+i=0
+while host_has_recovery; do
+  i=$((i + 1))
+  if [ $i -gt 10 ]; then
+    host_usb_list > "$L/usb-end.txt" 2>&1
+    echo "the phone is still in recovery mode. Linux did not start"
+    exit 1
+  fi
+  sleep 2
+done
 case "$P" in
   logs*)
     echo "waiting for Linux"
