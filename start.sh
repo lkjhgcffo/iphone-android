@@ -66,10 +66,15 @@ case "$P" in
     sh tools/getlogs.sh 240
     exit 0
     ;;
-  android-x|android-mini4) T= ;;
-  android*) T=1 ;;
+  android-x*) T= G=1 ;;
+  android-mini4) T= G= ;;
+  android*) T=1 G=1 ;;
   *) exit 0 ;;
 esac
+same() {
+  C=$(cksum < "$1" | cut -d' ' -f1)
+  sh tools/phone.sh "echo S\$(cksum < $2 | cut -d' ' -f1)E" 2>/dev/null | grep -q "S${C}E"
+}
 echo "waiting for Android"
 S=$(date +%s)
 i=0
@@ -97,13 +102,13 @@ while [ $i -lt 120 ]; do
     else
       sh steps/install-touch.sh && echo "touch installed"
     fi
-    if [ -n "$T" ] && ! sh tools/phone.sh 'test -f /data/ip8cam/ispprobe.ko && echo C$((1+1))' 2>/dev/null | grep -q C2; then
+    if [ -n "$T" ] && ! same out/ispprobe.ko /data/ip8cam/ispprobe.ko; then
       sh steps/install-camera.sh && echo "camera installed"
     fi
     if ! sh tools/phone.sh 'test -f /data/ip8bat/health && echo P$((1+1))' 2>/dev/null | grep -q P2; then
       sh steps/install-battery.sh && echo "battery installed"
     fi
-    if [ -n "$T" ] && ! sh tools/phone.sh 'test -f /data/ip8gpu/lib/libgallium_dri.so && echo G$((1+1))' 2>/dev/null | grep -q G2; then
+    if [ -n "$G" ] && ! { same out/mesa/libgallium_dri.so /data/ip8gpu/lib/libgallium_dri.so && same out/powervr-t8015.ko /data/ip8gpu/powervr-t8015.ko; }; then
       sh steps/install-gpu.sh && echo "gpu installed"
     fi
     sleep 20

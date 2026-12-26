@@ -18,6 +18,11 @@ git reset -q --hard
 git clean -fdq
 git apply $W/kernel/orchard-linux.patch
 git apply $W/kernel/xdroid-gpu-dt.patch
+git apply $W/kernel/apple-dtc.patch
+git apply $W/kernel/sleep.patch
+git apply $W/kernel/iphone-x.patch
+git apply $W/kernel/backlight.patch
+git apply $W/kernel/display.patch
 cp $W/kernel/config .config
 rm -rf firmware
 mkdir firmware

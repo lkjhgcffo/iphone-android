@@ -5,6 +5,7 @@
 #include <linux/firmware.h>
 #include <linux/platform_device.h>
 #include <linux/dma-mapping.h>
+#include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/iopoll.h>
 #include <linux/bitfield.h>
@@ -29,9 +30,9 @@ static int reflector = 1;
 module_param(reflector, int, 0444);
 static int pfdart;
 module_param(pfdart, int, 0444);
-static int fwbuf = 0xb00000;
+static int fwbuf;
 module_param(fwbuf, int, 0444);
-static int platform = 0xa0;
+static int platform;
 module_param(platform, int, 0444);
 static int periph = 1;
 module_param(periph, int, 0444);
@@ -55,8 +56,10 @@ static int fps_min = 24, fps_max = 30;
 module_param(fps_min, int, 0644);
 module_param(fps_max, int, 0644);
 static bool vcam_ok, vprep_ok, isp_live;
-static u8 *vstage;
-static int vframe_ready, vstreaming;
+#define NENC 2
+static u8 *vstage[NENC];
+static int vframe_ready[NENC], vstreaming;
+static u32 vfseq[NENC], vcap_seq;
 static int lpdp = -1;
 static int startmask = 1;
 static int extramask;
@@ -101,7 +104,7 @@ static void __iomem *pmgr;
 #define ISP_MBOX	0x3298100
 #define ISP_MAGIC_WAKE	0x8042006
 #define ISP_MAGIC_ARGS	0xf7fbdff9
-#define IPC_IOVA	0xb00000
+#define IPC_IOVA	((u32)fwbuf)
 #define IPC_SIZE	0x1c000
 #define HEAP_IOVA	0x1000000
 #define ARGS_SIZE	0xa8
@@ -138,12 +141,7 @@ static void __iomem *pmgr;
 #define DART_DIAG_IOS		0x80000100
 #define NSID			4
 
-#define FW_TEXT_OFF	0x4000
-#define FW_TEXT_SIZE	0x828000
-#define FW_DATA_OFF	0x82c000
-#define FW_DATA_FSIZE	0x5c000
-#define FW_DATA_VSIZE	0x7c000
-#define FW_SPAN		(FW_TEXT_SIZE + FW_DATA_VSIZE)
+static u32 text_off, text_size, data_off, data_fsize, data_vsize;
 
 static struct platform_device *pdev;
 static struct device *dev;
@@ -411,6 +409,37 @@ static void dart_fini(void)
 
 static const struct firmware *fw_keep;
 
+static int fw_parse(const struct firmware *fw)
+{
+	const u32 *h = (const u32 *)fw->data;
+	u32 o = 32, i;
+
+	text_size = data_vsize = 0;
+	if (fw->size < 0x4000 || h[0] != 0xfeedfacf)
+		return -EINVAL;
+	for (i = 0; i < h[4] && o + 0x48 <= 0x4000; i++) {
+		const u32 *c = (const u32 *)(fw->data + o);
+		const u64 *q = (const u64 *)(c + 6);
+
+		if (c[1] < 8)
+			return -EINVAL;
+		if (c[0] == 0x19) {
+			if (q[2] + q[3] > fw->size || q[0] + q[1] > SZ_16M)
+				return -EINVAL;
+			if (!strncmp((const char *)(c + 2), "__TEXT", 16) && !q[0]) {
+				text_off = q[2];
+				text_size = q[3];
+			} else if (!strncmp((const char *)(c + 2), "__DATA", 16) && q[0] == text_size) {
+				data_off = q[2];
+				data_fsize = q[3];
+				data_vsize = q[1];
+			}
+		}
+		o += c[1];
+	}
+	return text_size && data_vsize ? 0 : -EINVAL;
+}
+
 static int fw_load(void)
 {
 	const struct firmware *fw;
@@ -425,12 +454,12 @@ static int fw_load(void)
 		}
 	}
 	fw = fw_keep;
-	if (fw->size < FW_DATA_OFF + FW_DATA_FSIZE || *(u32 *)fw->data != 0xfeedfacf) {
+	if (fw_parse(fw) || text_size + data_vsize > fwbuf) {
 		pr_err("ispprobe: bad fw size 0x%zx magic 0x%08x\n", fw->size, *(u32 *)fw->data);
 
 		return -EINVAL;
 	}
-	nfw = DIV_ROUND_UP(max_t(u32, fwbuf, FW_SPAN), PAGE_SIZE);
+	nfw = DIV_ROUND_UP((u32)fwbuf, PAGE_SIZE);
 	fwpages = kcalloc(nfw, sizeof(*fwpages), GFP_KERNEL);
 	fwdma = kcalloc(nfw, sizeof(*fwdma), GFP_KERNEL);
 	if (!fwpages || !fwdma) {
@@ -450,10 +479,10 @@ static int fw_load(void)
 		for (k = 0; k < PAGE_SIZE; k += 4) {
 			u32 a = iova + k, src;
 
-			if (a < FW_TEXT_SIZE)
-				src = FW_TEXT_OFF + a;
-			else if (a - FW_TEXT_SIZE < FW_DATA_FSIZE)
-				src = FW_DATA_OFF + (a - FW_TEXT_SIZE);
+			if (a < text_size)
+				src = text_off + a;
+			else if (a - text_size < data_fsize)
+				src = data_off + (a - text_size);
 			else
 				continue;
 			*(u32 *)(va + k) = *(const u32 *)(fw->data + src);
@@ -699,6 +728,7 @@ static int stage_args(void)
 		return ret;
 	}
 	dart_flush();
+	sm_next = max_t(u32, SM_IOVA, ALIGN(HEAP_IOVA + hsize, SZ_1M));
 	q = pool_alloc(qsize);
 	a = pool_alloc(ARGS_SIZE);
 	c = pool_alloc(CMD_SIZE);
@@ -844,6 +874,9 @@ fail:
 	return 1;
 }
 
+static int ndrop;
+module_param(ndrop, int, 0444);
+
 static void terminal(u32 rel, u32 len)
 {
 	char buf[257];
@@ -863,6 +896,8 @@ static void terminal(u32 rel, u32 len)
 	for (i = 0; i < len; i++)
 		if (buf[i] < 0x20 || buf[i] > 0x7e)
 			buf[i] = '.';
+	if (strstr(buf, "Frame done timeout"))
+		ndrop++;
 	if (strstr(buf, "CAM0_SHUTDOWN: 0x") || strstr(buf, "CSMBusController") || strstr(buf, "ISPCPU:     00"))
 		return;
 	if (term_lines++ < 3000)
@@ -879,6 +914,7 @@ static int out_w = 1928;
 module_param(out_w, int, 0444);
 static u32 s_w, s_h, s_stride, pool_meta = 1, pool_frame = 2, meta_size;
 static int nframes, nt2h, saved, streaming;
+module_param(nframes, int, 0444);
 static u32 ret_mask;
 static void save_frame(u32 iova);
 
@@ -894,17 +930,25 @@ static void bt_handle(u32 list, u32 len, u32 w2)
 	if (nt2h <= 8)
 		pr_info("ispprobe: T2H #%d list 0x%x len 0x%x w2 %08x: type %u count %u\n",
 			nt2h, list, len, w2, hdr[0], hdr[1]);
-	for (i = 0; i < hdr[1] && i < 8; i++) {
-		iova_rw(list + 8 + i * 0x30, e, 0x30, false);
+	for (i = 0; i < hdr[1] && i < 2 * NBUF; i++) {
+		if (iova_rw(list + 8 + i * 0x30, e, 0x30, false))
+			break;
 		if (nt2h <= 8)
 			pr_info("ispprobe:   e%u: addr %08x %08x %08x %08x flags %08x %08x %08x %08x planes %u pool %08x tag %08x%08x\n",
 				i, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7], e[8], e[9], e[11], e[10]);
 		if ((e[9] & 0x0fffffff) == pool_frame && streaming) {
 			nframes++;
 			if (v4l2) {
-				if (vstreaming && vstage && !vframe_ready &&
-				    !iova_rw(e[0], vstage, s_stride * s_h * 3 / 2, false))
-					vframe_ready = 1;
+				int k;
+
+				for (k = 0; k < NENC; k++)
+					if (!smp_load_acquire(&vframe_ready[k]))
+						break;
+				if (vstreaming && k < NENC && vstage[k] &&
+				    !iova_rw(e[0], vstage[k], s_stride * s_h * 3 / 2, false)) {
+					vfseq[k] = vcap_seq++;
+					smp_store_release(&vframe_ready[k], 1);
+				}
 			} else {
 				u8 px[64];
 				u32 sum = 0, k;
@@ -915,7 +959,7 @@ static void bt_handle(u32 list, u32 len, u32 w2)
 					pr_info("ispprobe: frame %d center Y avg %u\n", nframes, sum / 64);
 				}
 			}
-			if (!v4l2 && (nframes == save_at || nframes == 1))
+			if (!v4l2 && nframes == save_at)
 				save_frame(e[0]);
 		}
 		if (streaming && (e[10] & 0xfffc) == 0x2000)
@@ -1566,6 +1610,7 @@ static void first_cmds(void)
 		stream_test();
 	if (step >= 8 && v4l2) {
 		vprep_ok = !stream_prepare();
+		prep_cam = vprep_ok ? cam : -1;
 		if (vprep_ok && !vcam_ok)
 			vcam_ok = !vcam_register();
 	}
@@ -1584,10 +1629,37 @@ static void pins_log(const char *when)
 			readl(pins + 4 * spins[i].pin));
 }
 
+static int refclk = 1;
+module_param(refclk, int, 0444);
+
+static void isp_refclk_set(void)
+{
+	static const u8 opt[] = { 0x9e, 0x9e, 0x9e };
+	void __iomem *r;
+	u32 v;
+	int i, t;
+
+	if (!refclk)
+		return;
+	r = ioremap(0x232040210ULL, 0x10);
+	if (!r)
+		return;
+	for (i = 0; i < ARRAY_SIZE(opt); i++) {
+		v = readl(r + 4 * i);
+		v = (v & 0x7cffffc0) | ((opt[i] >> 6) << 24) | (opt[i] & 0x3f) | BIT(31);
+		writel(v, r + 4 * i);
+		for (t = 0; t < 1000 && (readl(r + 4 * i) & BIT(30)); t++)
+			udelay(1);
+		pr_info("ispprobe: isp ref%d clk = %08x\n", i, readl(r + 4 * i));
+	}
+	iounmap(r);
+}
+
 static int sensor_power(void)
 {
 	int i;
 
+	isp_refclk_set();
 	pins = ioremap(PIN_PA, 0x1000);
 	if (!pins)
 		return -ENOMEM;
@@ -1914,6 +1986,15 @@ static void torch_guard_fn(struct work_struct *w)
 	mutex_unlock(&vc_isp);
 }
 
+static void torch_restore(void)
+{
+	if (!torch_on)
+		return;
+	torch_sent = -1;
+	if (torch_apply())
+		torch_on = 0;
+}
+
 static int torch_set(const char *val, const struct kernel_param *kp)
 {
 	u32 pkt[0x40 / 4] = { 0, 0x602, 0 };
@@ -1983,6 +2064,11 @@ static int __init ispprobe_init(void)
 {
 	int i, ret = 0;
 
+	if (!platform)
+		platform = of_machine_is_compatible("apple,d22") ||
+			   of_machine_is_compatible("apple,d221") ? 0xa2 : 0xa0;
+	if (!fwbuf)
+		fwbuf = platform == 0xa2 ? 0xf00000 : 0xb00000;
 	pmgr = ioremap(PMGR_BASE, PMGR_SIZE);
 	if (!pmgr)
 		return -ENOMEM;

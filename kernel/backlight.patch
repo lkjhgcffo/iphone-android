@@ -1,0 +1,26 @@
+diff --git a/drivers/video/backlight/apple_dwi_bl.c b/drivers/video/backlight/apple_dwi_bl.c
+index 54869a2e7..144a817d2 100644
+--- a/drivers/video/backlight/apple_dwi_bl.c
++++ b/drivers/video/backlight/apple_dwi_bl.c
+@@ -45,6 +45,11 @@
+  */
+ #define DWI_BL_LED_ON_DELAY_US		600
+ 
++/* Android's slider ends at 0: keep a screen that is on visible */
++static int min_level = 24;
++module_param(min_level, int, 0644);
++MODULE_PARM_DESC(min_level, "lowest level while the backlight is on");
++
+ struct dwi_bl_led_enable {
+ 	u8 reg;
+ 	u8 mask;
+@@ -105,6 +110,9 @@ static int dwi_bl_update_status(struct backlight_device *bl)
+ 
+ 	int brightness = backlight_get_brightness(bl);
+ 
++	if (!backlight_is_blank(bl))
++		brightness = clamp(min_level, brightness, DWI_BL_MAX_BRIGHTNESS);
++
+ 	u32 cmd = 0;
+ 	u32 ctl;
+ 	int ret;

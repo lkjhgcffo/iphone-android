@@ -540,10 +540,11 @@ static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_statu
 }
 
 static struct devfreq_simple_ondemand_data pvr_apple_ondemand = {
-	/* a frame must finish well inside 16.7 ms: fast early (Orchard's A10 values) */
-	.upthreshold = 40,
+	.upthreshold = 75,
 	.downdifferential = 10,
 };
+module_param_named(apple_up_threshold, pvr_apple_ondemand.upthreshold, uint, 0644);
+module_param_named(apple_down_differential, pvr_apple_ondemand.downdifferential, uint, 0644);
 
 static void pvr_apple_cooling_remove(void *cooling)
 {

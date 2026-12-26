@@ -13,4 +13,4 @@ for f in libEGL_mesa.so libGLESv1_CM_mesa.so libGLESv2_mesa.so libgallium_dri.so
   sh tools/push.sh out/mesa/$f /data/ip8gpu/lib/$f
 done
 sh tools/phone.sh 'chmod 644 /data/ip8gpu/powervr-t8015.ko /data/ip8gpu/fw/apple/* /data/ip8gpu/lib/*; ls -l /data/ip8gpu/lib'
-echo "start with android-gpu (8 Plus: android-plus-gpu) to turn on the GPU"
+echo "start with android-gpu (8 Plus: android-plus-gpu. X: android-x-gpu) to turn on the GPU"

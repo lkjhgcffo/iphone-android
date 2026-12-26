@@ -57,18 +57,19 @@ flowchart TD
 | Wi-Fi | Yes | Yes | - | - |
 | Volume buttons | Yes | Yes | - | - |
 | Apps and the web browser | Yes | Yes | - | - |
-| GPU acceleration | Yes. OpenGL ES 3.0. | Should work. Not tested yet. | - | - |
-| Front camera | Yes | Should work. Not tested yet. | - | - |
-| Flashlight | Yes | Should work. Not tested yet. | - | - |
-| Battery percent | Yes | Should work. Not tested yet. | - | - |
+| GPU acceleration | Yes. OpenGL ES 3.0. | Yes. OpenGL ES 3.0. | - | - |
+| Front camera | Yes | Yes | - | - |
+| Rear camera | Yes | Should work. Not tested yet. | - | - |
+| Flashlight | Yes | Yes | - | - |
+| Battery percent | Yes | Yes | - | - |
 | Charging | Yes. Tested near full on a Mac cable. | Should work. Not tested yet. | - | - |
-| Sleep with the screen off | Yes. Wi-Fi stays on. The side button wakes it. | Should work. Not tested yet. | - | - |
+| Sleep with the screen off | Yes. Wi-Fi stays on. The side button wakes it. It is a light sleep and uses more battery than iOS. | Should work. Not tested yet. | - | - |
+| Heat control with the iOS limits | Yes. It slows the CPU and the GPU down near 80 C. | Should work. Not tested yet. | Not tested | - |
 | Sound | No | No | - | - |
-| Screen brightness | No | No | - | - |
+| Screen brightness | Yes | Should work. Not tested yet. | - | - |
 | Home button | No | No | - | - |
 | Bluetooth | No | No | - | - |
 | Calls and mobile data | No | No | - | - |
-| Rear camera | No | No | - | - |
 
 **-** means Android does not get that far on this device yet.
 
@@ -258,10 +259,13 @@ cd ~/iphone-android
 | --- | --- |
 | iPhone 8 | `sh start.sh android-gpu` |
 | iPhone 8 Plus | `sh start.sh android-plus-gpu` |
+| iPhone X | `sh start.sh android-x-gpu` |
 
 If Android does not start with the GPU use the first start command. The GPU driver comes from [x-droid](https://github.com/martepato/x-droid). Vulkan still runs on the CPU.
 
-**Flashlight:** swipe down from the top two times. Tap **Flashlight**. Touch and hold it for the brightness slider. **Camera:** open the Camera app. It uses the front camera.
+**Flashlight:** swipe down from the top two times. Tap **Flashlight**. Touch and hold it for the brightness slider. **Camera:** open the Camera app. To switch between the rear and the front camera tap the three dots and then the camera icon. Photos are saved in the `Pictures` folder.
+
+**iPhone X:** the camera and the flashlight are not tested yet. They are off until you run `sh steps/install-camera.sh` while Android runs. Then start again.
 
 ## Update
 
@@ -333,7 +337,7 @@ If palera1n does not run on this Mac put the phone in DFU mode by hand first. Th
 
 ### Build on macOS Big Sur (Intel)
 
-Not tested yet. Big Sur cannot run the newest Lima. So this way uses Lima 1.2.1 with QEMU and builds everything inside a Linux VM with the Linux steps. You need MacPorts and about 40 GB of free space. Run these one by one:
+Tested on an Intel MacBook Pro from 2014 with an iPhone 8 Plus. A first install (step 5) from it is not tested yet. Big Sur cannot run the newest Lima. So this way uses Lima 1.2.1 with QEMU and builds everything inside a Linux VM with the Linux steps. You need MacPorts and about 40 GB of free space. Run these one by one:
 
 ```
 xcode-select --install
@@ -487,13 +491,13 @@ The same as on the Mac. `sh steps/update.sh` runs on your computer.
 | --- | --- |
 | `start.sh` | Starts Android or Linux on the phone |
 | `steps/` | The install steps |
-| `boot/` | Boot settings and the m1n1 patch |
-| `kernel/` | The Linux kernel patch and config |
+| `boot/` | Boot settings and the m1n1 patch and the recovery ramdisk |
+| `kernel/` | The Linux kernel patches and config |
 | `android/` | Files added to Android: the `odm` partition and the boot fstab |
 | `touch/` | The touchscreen driver for iPhone 8 and 8 Plus |
 | `camera/` | The camera and flashlight driver and small patches for the Android camera files |
 | `battery/` | A small patch that shows the real battery |
-| `gpu/` | The GPU driver from x-droid and one small patch for the camera on the GPU |
+| `gpu/` | The GPU driver from x-droid and one patch for speed and for the camera on the GPU |
 | `tools/` | Helper scripts |
 
 The steps make these folders. They are not part of the project: `apple/` and `out/` and `mesa/` and `ndk/` and `logs/` and `m1n1/` and `remote_boot/`. On Linux the kernel build is in `~/.cache/iphone-android`.
@@ -509,4 +513,4 @@ The steps make these folders. They are not part of the project: `apple/` and `ou
 
 ## License
 
-The kernel patch and `hx-touchd` are GPL-2.0 like the code they come from. Everything else here is GPL-2.0 too. The files in `gpu/` from x-droid keep their own licenses: the kernel driver is GPL-2.0-only OR MIT and the Mesa patches are MIT. See `gpu/README.md`. Apple firmware is not included.
+The kernel patch and `hx-touchd` are GPL-2.0 like the code they come from. Everything else here is GPL-2.0 too. The files in `gpu/` from x-droid keep their own licenses: the kernel driver is GPL-2.0-only OR MIT and the Mesa patches are MIT. See `gpu/README.md`. `boot/initramfs.gz` is the ramdisk from [HoolockRD](https://github.com/HoolockLinux/HoolockRD) commit 2dce746e1165ad81b23e354773c19795dbd6b328 without changes. It is GPL-3.0. It has [BusyBox](https://busybox.net) inside (GPL-2.0). Apple firmware is not included.

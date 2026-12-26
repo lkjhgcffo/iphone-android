@@ -15,7 +15,6 @@ vm_run sh tools/vm-images.sh
 python3 tools/simg2img.py out/super.img out/super.raw
 O=$(python3 tools/odm-offset.py out/super.raw | awk '{print $1}')
 dd if=out/odm.img of=out/super.raw bs=4096 seek=$((O / 4096)) conv=notrunc
-curl -L -o out/rd.zip https://nightly.link/HoolockLinux/HoolockRD/workflows/build/master/initramfs.gz.zip
-unzip -o out/rd.zip -d out
+cp boot/initramfs.gz out/initramfs.gz
 sh boot/mkpayload.sh
 echo "android done"

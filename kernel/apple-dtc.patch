@@ -1,0 +1,349 @@
+diff --git a/drivers/thermal/Makefile b/drivers/thermal/Makefile
+index 406dffd8f..e4a19d3e8 100644
+--- a/drivers/thermal/Makefile
++++ b/drivers/thermal/Makefile
+@@ -71,3 +71,4 @@ obj-$(CONFIG_KHADAS_MCU_FAN_THERMAL)	+= khadas_mcu_fan.o
+ obj-$(CONFIG_LOONGSON2_THERMAL)	+= loongson2_thermal.o
+ obj-$(CONFIG_APPLE_S8003_THERMAL)	+= apple_s8003_thermal.o
+ obj-$(CONFIG_THERMAL_CORE_TESTING)	+= testing/
++obj-$(CONFIG_APPLE_S8003_THERMAL)	+= apple_dtc.o
+diff --git a/drivers/thermal/apple_dtc.c b/drivers/thermal/apple_dtc.c
+new file mode 100644
+index 000000000..e7bbdbdad
+--- /dev/null
++++ b/drivers/thermal/apple_dtc.c
+@@ -0,0 +1,334 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Die temperature control for the A11, after iOS AppleDieTempController
++ * (AppleEmbeddedTempSensor.kext, iOS 16.7.16 20H392, t8015).
++ *
++ * iOS runs one PI loop per sensor group every loop-interval:
++ *   err   = max(group temps) - target
++ *   integ = clamp(integ + kits * err, 0, 1 << 32)
++ *   out   = clamp(integ + kp * err, 0, 1 << 32) >> 8
++ * and limits the loop's performance domain to (1 - out / 2^24).
++ * kits = ki * interval in seconds. Temperatures are in 0.01 C.
++ * kp, ki and the interval come from dietempctl0 in the D201 ADT.
++ *
++ * On top runs the slow die hotspot loop of thermalmonitord (D20AP-Info.plist,
++ * hotspots[0] DieTempHS): every ts = 5 s
++ *   e = target - T (C), I = clamp(I + ki * e * ts, 0, 255),
++ *   effort = clamp(kp * e + I, 0, 255)  (kp = -1.9922112, ki = -0.0689472)
++ * and the dtCPU and dtGPU decision tables map effort to the max load index (%)
++ * of the CPU and the GPU.
++ *
++ * The battery limit is not from iOS: both lose 20% at bat_warm and 20% more
++ * for every further 1 C, given back when the battery is 1 C cooler.
++ */
++
++#include <linux/cpufreq.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/pm_qos.h>
++#include <linux/power_supply.h>
++#include <linux/thermal.h>
++#include <linux/workqueue.h>
++
++static int target = 9500;
++module_param(target, int, 0644);
++MODULE_PARM_DESC(target, "fast loop target in 0.01 C, 0 = off");
++static int hs_target = 80;
++module_param(hs_target, int, 0644);
++MODULE_PARM_DESC(hs_target, "slow die hotspot target in C, 0 = off");
++static unsigned int hs_ts = 5;
++module_param(hs_ts, uint, 0644);
++static unsigned int interval_ms = 100;
++module_param(interval_ms, uint, 0644);
++static unsigned int kp = 0x460000;
++module_param(kp, uint, 0644);
++static unsigned int ki = 0x5780000;
++module_param(ki, uint, 0644);
++static int bat_warm = 40;
++module_param(bat_warm, int, 0644);
++MODULE_PARM_DESC(bat_warm, "battery limit in C, 0 = off");
++
++struct dtc_loop {
++	const char *zones[2];
++	int cpu;
++	struct thermal_zone_device *tz[2];
++	struct cpufreq_policy *policy;
++	struct freq_qos_request req;
++	bool have_req;
++	s64 integ;
++	u32 out;
++	int temp;
++	unsigned int cap;
++	unsigned int fcap;
++};
++
++/* dtCPU of the die hotspot: control effort -> max load index (%) */
++static const int dt_effort[] = { 0, 1, 76, 149, 251, 255 };
++static const int dt_maxli[] = { 101, 101, 66, 42, 5, 1 };
++/* dtGPU of the die hotspot */
++static const int dg_effort[] = { 0, 1, 69, 246, 254, 255 };
++static const int dg_maxli[] = { 101, 99, 80, 14, 2, 0 };
++
++static s64 hs_i;	/* integral, effort units x 1e7 */
++static int hs_effort;
++static int hs_li = 101;
++static int hs_gli = 101;
++static int bat_temp;
++static int bat_step;
++static unsigned long hs_next;
++
++static struct dtc_loop loops[] = {
++	{ .zones = { "soc-thermal", "pcluster-thermal" }, .cpu = 4 },
++	{ .zones = { "soc-thermal", "pcluster-thermal" }, .cpu = 0 },
++};
++
++static struct delayed_work dtc_work;
++
++static struct device *gpu_dev;
++static struct dev_pm_qos_request gpu_req;
++static unsigned int gpu_min, gpu_max;	/* kHz */
++static unsigned int gpu_cap, gpu_set;
++
++/* devfreq may wait for a running job here: not in the CPU loop's work */
++static void gpu_fn(struct work_struct *w)
++{
++	unsigned int cap = READ_ONCE(gpu_cap);
++
++	if (cap != gpu_set && dev_pm_qos_update_request(&gpu_req, cap) >= 0)
++		gpu_set = cap;
++}
++static DECLARE_WORK(gpu_work, gpu_fn);
++
++static int dtc_stat_get(char *buf, const struct kernel_param *kp_)
++{
++	int i, n = 0;
++
++	for (i = 0; i < ARRAY_SIZE(loops); i++)
++		n += sysfs_emit_at(buf, n, "cpu%d temp=%d out=%u cap=%u\n",
++				   loops[i].cpu, loops[i].temp, loops[i].out,
++				   loops[i].cap);
++	n += sysfs_emit_at(buf, n, "gpu cap=%u\n", gpu_set);
++	n += sysfs_emit_at(buf, n, "hs effort=%d maxli=%d maxgli=%d\n", hs_effort, hs_li, hs_gli);
++	n += sysfs_emit_at(buf, n, "battery temp=%d step=%d\n", bat_temp, bat_step);
++	return n;
++}
++
++static const struct kernel_param_ops dtc_stat_ops = { .get = dtc_stat_get };
++module_param_cb(stat, &dtc_stat_ops, NULL, 0444);
++
++static void dtc_run(struct dtc_loop *l)
++{
++	struct cpufreq_policy *p = l->policy;
++	int i, t, li, maxt = INT_MIN;
++	s64 err, o, kits;
++	unsigned int span, cap;
++
++	for (i = 0; i < 2; i++) {
++		if (!l->tz[i] || thermal_zone_get_temp(l->tz[i], &t))
++			continue;
++		if (t / 10 > maxt)
++			maxt = t / 10;
++	}
++	if (maxt == INT_MIN)
++		return;
++	l->temp = maxt;
++
++	if (target <= 0) {
++		l->integ = 0;
++		l->out = 0;
++	} else {
++		kits = (s64)ki * interval_ms / 1000;
++		err = maxt - target;
++		l->integ = clamp_t(s64, l->integ + kits * err, 0, 1LL << 32);
++		o = clamp_t(s64, l->integ + (s64)kp * err, 0, 1LL << 32);
++		l->out = o >> 8;
++	}
++
++	span = p->cpuinfo.max_freq - p->cpuinfo.min_freq;
++	cap = p->cpuinfo.min_freq +
++	      (unsigned int)(((u64)span * ((1U << 24) - l->out)) >> 24);
++	l->fcap = cap;
++	li = min(hs_li, 100 - 20 * bat_step);
++	if (li < 100)
++		cap = min(cap, max(p->cpuinfo.min_freq,
++				   p->cpuinfo.max_freq / 100 * li));
++	if (cap != l->cap) {
++		l->cap = cap;
++		freq_qos_update_request(&l->req, cap);
++	}
++}
++
++static void gpu_run(u32 out)
++{
++	unsigned int cap;
++	int li = min(hs_gli, 100 - 20 * bat_step);
++
++	cap = gpu_min + (unsigned int)(((u64)(gpu_max - gpu_min) * ((1U << 24) - out)) >> 24);
++	if (li < 100)
++		cap = min(cap, max(gpu_min, gpu_max / 100 * li));
++	if (cap != gpu_cap) {
++		WRITE_ONCE(gpu_cap, cap);
++		queue_work(system_long_wq, &gpu_work);
++	}
++}
++
++static void bat_run(void)
++{
++	union power_supply_propval v;
++	struct power_supply *psy = power_supply_get_by_name("macsmc-battery");
++	int ret;
++
++	if (!psy)
++		return;
++	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP, &v);
++	power_supply_put(psy);
++	if (ret)
++		return;
++	bat_temp = v.intval;
++	if (bat_warm <= 0)
++		bat_step = 0;
++	else if (bat_step < 4 && bat_temp >= (bat_warm + bat_step) * 10)
++		bat_step++;
++	else if (bat_step > 0 && bat_temp < (bat_warm + bat_step - 2) * 10)
++		bat_step--;
++}
++
++static int dt_map(const int *x, const int *y, int n, int v)
++{
++	int i;
++
++	for (i = 1; i < n - 1; i++)
++		if (v <= x[i])
++			break;
++	return y[i - 1] + (y[i] - y[i - 1]) * (v - x[i - 1]) / (x[i] - x[i - 1]);
++}
++
++static void hs_run(void)
++{
++	int i, t = INT_MIN;
++	s64 e, eff;
++
++	for (i = 0; i < ARRAY_SIZE(loops); i++)
++		t = max(t, loops[i].temp);
++	if (hs_target <= 0 || t == INT_MIN) {
++		hs_i = 0;
++		hs_effort = 0;
++		hs_li = 101;
++		hs_gli = 101;
++		return;
++	}
++	/* e in 0.01 C; gains x 1e7 */
++	e = (s64)hs_target * 100 - t;
++	hs_i = clamp_t(s64, hs_i + div_s64(-689472LL * e * hs_ts, 100), 0, 255LL * 10000000);
++	eff = div_s64(-19922112LL * e, 100) + hs_i;
++	hs_effort = clamp_t(s64, div_s64(eff, 10000000), 0, 255);
++	hs_li = dt_map(dt_effort, dt_maxli, ARRAY_SIZE(dt_effort), hs_effort);
++	hs_gli = dt_map(dg_effort, dg_maxli, ARRAY_SIZE(dg_effort), hs_effort);
++}
++
++static void dtc_fn(struct work_struct *w)
++{
++	int i;
++
++	if (time_after_eq(jiffies, hs_next)) {
++		hs_run();
++		bat_run();
++		hs_next = jiffies + secs_to_jiffies(max(hs_ts, 1U));
++	}
++
++	for (i = 0; i < ARRAY_SIZE(loops); i++)
++		if (loops[i].have_req)
++			dtc_run(&loops[i]);
++	if (gpu_dev)
++		gpu_run(loops[0].out);
++	schedule_delayed_work(&dtc_work, msecs_to_jiffies(max(interval_ms, 10U)));
++}
++
++/* the GPU's table: m1n1 fills it from the Apple device tree */
++static void gpu_setup(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,t8015-gpu");
++	struct device_node *opps, *opp;
++	struct platform_device *pdev;
++	u64 hz;
++
++	if (!np)
++		return;
++	opps = of_parse_phandle(np, "operating-points-v2", 0);
++	if (opps) {
++		for_each_available_child_of_node(opps, opp) {
++			if (of_property_read_u64(opp, "opp-hz", &hz))
++				continue;
++			gpu_max = max(gpu_max, (unsigned int)DIV_ROUND_UP_ULL(hz, 1000));
++			gpu_min = min_not_zero(gpu_min, (unsigned int)DIV_ROUND_UP_ULL(hz, 1000));
++		}
++		of_node_put(opps);
++	}
++	pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!pdev)
++		return;
++	gpu_cap = gpu_set = gpu_max;
++	if (gpu_max && dev_pm_qos_add_request(&pdev->dev, &gpu_req,
++					      DEV_PM_QOS_MAX_FREQUENCY, gpu_max) >= 0)
++		gpu_dev = &pdev->dev;
++	else
++		put_device(&pdev->dev);
++}
++
++static struct delayed_work dtc_setup_work;
++static int dtc_tries;
++
++static void dtc_setup(struct work_struct *w)
++{
++	int i, j, ret;
++
++	for (i = 0; i < ARRAY_SIZE(loops); i++) {
++		struct dtc_loop *l = &loops[i];
++
++		for (j = 0; j < 2; j++) {
++			if (l->tz[j])
++				continue;
++			l->tz[j] = thermal_zone_get_zone_by_name(l->zones[j]);
++			if (IS_ERR(l->tz[j]))
++				l->tz[j] = NULL;
++		}
++		if (!l->policy)
++			l->policy = cpufreq_cpu_get(l->cpu);
++	}
++	for (i = 0; i < ARRAY_SIZE(loops); i++)
++		if (!loops[i].policy || (!loops[i].tz[0] && !loops[i].tz[1]))
++			break;
++	if (i < ARRAY_SIZE(loops) && ++dtc_tries < 120) {
++		schedule_delayed_work(&dtc_setup_work, HZ);
++		return;
++	}
++	for (i = 0; i < ARRAY_SIZE(loops); i++) {
++		struct dtc_loop *l = &loops[i];
++
++		if (!l->policy)
++			continue;
++		l->cap = l->policy->cpuinfo.max_freq;
++		ret = freq_qos_add_request(&l->policy->constraints, &l->req,
++					   FREQ_QOS_MAX, l->cap);
++		if (ret >= 0)
++			l->have_req = true;
++	}
++	gpu_setup();
++	pr_info("apple-dtc: die temperature control on (%d C), GPU %u-%u MHz\n",
++		hs_target, gpu_min / 1000, gpu_max / 1000);
++	INIT_DELAYED_WORK(&dtc_work, dtc_fn);
++	schedule_delayed_work(&dtc_work, msecs_to_jiffies(interval_ms));
++}
++
++static int __init dtc_init(void)
++{
++	if (!of_machine_is_compatible("apple,t8015"))
++		return 0;
++	INIT_DELAYED_WORK(&dtc_setup_work, dtc_setup);
++	schedule_delayed_work(&dtc_setup_work, HZ);
++	return 0;
++}
++late_initcall(dtc_init);

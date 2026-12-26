@@ -1,0 +1,132 @@
+diff --git a/arch/arm64/boot/dts/apple/t8015-x.dtsi b/arch/arm64/boot/dts/apple/t8015-x.dtsi
+index 0ba9bcded..32a2cf1e3 100644
+--- a/arch/arm64/boot/dts/apple/t8015-x.dtsi
++++ b/arch/arm64/boot/dts/apple/t8015-x.dtsi
+@@ -50,6 +50,12 @@ touchscreen: touchscreen@0 {
+ 		firmware-name = "apple/d221-touch";
+ 		touchscreen-size-x = <1125>;
+ 		touchscreen-size-y = <2436>;
++		/*
++		 * m1n1 hides the notch: the framebuffer starts 90 rows down
++		 * the panel (1125x2346). Start the touch axis there too, so
++		 * a tap lands where the finger is.
++		 */
++		touchscreen-min-y = <90>;
+ 	};
+ };
+ 
+@@ -60,3 +66,47 @@ &dsi_bl {
+ 	default-brightness-level = <740>;
+ 	status = "okay";
+ };
++
++&smc_hwmon {
++	#thermal-sensor-cells = <1>;
++};
++
++/ {
++	thermal-zones {
++		battery-thermal {
++			polling-delay-passive = <2000>;
++			polling-delay = <5000>;
++			thermal-sensors = <&smc_hwmon 0>;
++
++			trips {
++				battery_warm: battery-warm {
++					temperature = <40000>;
++					hysteresis = <1000>;
++					type = "passive";
++				};
++
++				battery-crit {
++					temperature = <50000>;
++					hysteresis = <0>;
++					type = "critical";
++				};
++			};
++
++			cooling-maps {
++				map0 {
++					trip = <&battery_warm>;
++					cooling-device = <&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++
++				map1 {
++					trip = <&battery_warm>;
++					cooling-device = <&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
++							 <&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++	};
++};
+diff --git a/drivers/input/touchscreen/apple_hidspi_ts.c b/drivers/input/touchscreen/apple_hidspi_ts.c
+index 64fed8647..c6defa4a8 100644
+--- a/drivers/input/touchscreen/apple_hidspi_ts.c
++++ b/drivers/input/touchscreen/apple_hidspi_ts.c
+@@ -53,6 +53,8 @@
+ #define HIDSPI_XFER		(HIDSPI_PAD + HIDSPI_PKT)
+ #define HIDSPI_READ		0x20
+ #define HIDSPI_WRITE		0x40
++#define HIDSPI_IDLE		0x80
++#define HIDSPI_PAD_WORD		0xdeadbeef
+ #define HIDSPI_DEV_INFO		0xd0
+ #define HIDSPI_DEV_TOUCH	0x00
+ #define HIDSPI_MSG_INPUT	0x10
+@@ -659,6 +661,7 @@ static int ahts_probe(struct spi_device *spi)
+ 	if (!ts)
+ 		return -ENOMEM;
+ 	ts->spi = spi;
++	spi_set_drvdata(spi, ts);
+ 	ts->min_x = -218;
+ 	ts->max_x = 6003;
+ 	ts->min_y = -220;
+@@ -673,6 +676,11 @@ static int ahts_probe(struct spi_device *spi)
+ 	ts->irq_rx = devm_kzalloc(dev, HIDSPI_XFER, GFP_KERNEL);
+ 	if (!ts->tx || !ts->rx || !ts->irq_tx || !ts->irq_rx)
+ 		return -ENOMEM;
++	/* some replaced screens send touch reports only after an empty packet */
++	put_unaligned_le32(HIDSPI_PAD_WORD, ts->irq_tx);
++	ts->irq_tx[HIDSPI_PAD] = HIDSPI_IDLE;
++	put_unaligned_le16(crc16(0, ts->irq_tx + HIDSPI_PAD, HIDSPI_PKT - 2),
++			   ts->irq_tx + HIDSPI_PAD + HIDSPI_PKT - 2);
+ 
+ 	ts->ana = devm_regulator_get(dev, "ana");
+ 	if (IS_ERR(ts->ana))
+@@ -742,6 +750,25 @@ static int ahts_probe(struct spi_device *spi)
+ 	return 0;
+ }
+ 
++static int ahts_suspend(struct device *dev)
++{
++	struct apple_hidspi_ts *ts = spi_get_drvdata(to_spi_device(dev));
++
++	flush_work(&ts->recover);
++	disable_irq(ts->spi->irq);
++	return 0;
++}
++
++static int ahts_resume(struct device *dev)
++{
++	struct apple_hidspi_ts *ts = spi_get_drvdata(to_spi_device(dev));
++
++	enable_irq(ts->spi->irq);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ahts_pm_ops, ahts_suspend, ahts_resume);
++
+ static const struct of_device_id ahts_of_match[] = {
+ 	{ .compatible = "apple,d221-touchscreen" },
+ 	{ }
+@@ -757,6 +784,7 @@ MODULE_DEVICE_TABLE(spi, ahts_spi_id);
+ static struct spi_driver ahts_driver = {
+ 	.driver = {
+ 		.name = "apple-hidspi-ts",
++		.pm = pm_sleep_ptr(&ahts_pm_ops),
+ 		.of_match_table = ahts_of_match,
+ 	},
+ 	.id_table = ahts_spi_id,

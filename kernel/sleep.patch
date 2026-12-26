@@ -1,0 +1,495 @@
+diff --git a/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c b/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
+index 3a0c2b405..7284f9f0e 100644
+--- a/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
++++ b/drivers/gpu/drm/sysfb/drm_sysfb_modeset.c
+@@ -325,7 +325,7 @@ int drm_sysfb_plane_helper_atomic_check(struct drm_plane *plane,
+ 	ret = drm_atomic_helper_check_plane_state(new_plane_state, new_crtc_state,
+ 						  DRM_PLANE_NO_SCALING,
+ 						  DRM_PLANE_NO_SCALING,
+-						  false, false);
++						  false, true);
+ 	if (ret)
+ 		return ret;
+ 	else if (!new_plane_state->visible)
+diff --git a/drivers/input/misc/macsmc-input.c b/drivers/input/misc/macsmc-input.c
+index b3157f1f9..39a65fadc 100644
+--- a/drivers/input/misc/macsmc-input.c
++++ b/drivers/input/misc/macsmc-input.c
+@@ -12,6 +12,7 @@
+ #include <linux/mfd/core.h>
+ #include <linux/mfd/macsmc.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/reboot.h>
+ 
+ /**
+@@ -53,8 +54,8 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long
+ 	case BTN_TOUCHID:
+ 		pm_wakeup_dev_event(smcin->dev, 0, (smcin->wakeup_mode && state));
+ 
+-		/* Suppress KEY_POWER event to prevent immediate shutdown on wake */
+-		if (smcin->wakeup_mode)
++		/* Android needs the key to turn the screen on after a wake */
++		if (smcin->wakeup_mode && !of_machine_is_compatible("apple,t8015"))
+ 			return;
+ 
+ 		input_report_key(smcin->input, KEY_POWER, state);
+diff --git a/drivers/input/touchscreen/hx-touch.c b/drivers/input/touchscreen/hx-touch.c
+--- a/drivers/input/touchscreen/hx-touch.c
++++ b/drivers/input/touchscreen/hx-touch.c
+@@ -58,6 +58,8 @@
+ module_param(ip8_poll_always, bool, 0644);
+ static unsigned int ip8_poll_ms = 20;
+ module_param(ip8_poll_ms, uint, 0644);
++static unsigned int ip8_quiet_ms = 1000;
++module_param(ip8_quiet_ms, uint, 0644);
+ static unsigned int ip8_rel_on = 40;
+ module_param(ip8_rel_on, uint, 0644);
+ static unsigned int ip8_rel_off = 15;
+@@ -94,6 +96,8 @@
+     struct { u32 ms; u8 finger, state, valid, why; u16 pres, major; s16 rx, ry; u16 x, y; } ip8_clog[256];
+     unsigned ip8_ci;
+     unsigned ip8_polls;
++    unsigned ip8_seen, ip8_quiet_n, ip8_skips, ip8_sumbad;
++    unsigned long ip8_quiet;
+     struct work_struct ip8_sw;
+     unsigned ip8_s_ms, ip8_s_n, ip8_s_samples;
+     u32 ip8_s_t[4096];
+@@ -106,6 +110,7 @@
+     u16 ip8_fr_len[32];
+     unsigned ip8_fi, ip8_wakes;
+     ktime_t ip8_last_xfer;
++    bool ip8_poll_stopped;
+ };
+ 
+ #define miscdev_to_hxt(md) container_of(md, struct hx_touch_data, misc_dev)
+@@ -655,7 +660,7 @@
+     n = rx[2] | ((unsigned)rx[3] << 8);
+     if(!(n & ~2u))
+         return 0;
+-    if(n + 5 > wire) {
++    if(n < 3 || n + 5 > wire) {
+         hxt->ip8_bad++;
+         return -EAGAIN;
+     }
+@@ -671,9 +676,11 @@
+         sum -= rx[5 + i];
+     if(sum) {
+         hxt->ip8_csum++;
++        hxt->ip8_sumbad++;
+         return -EAGAIN;
+     }
+     hx_touch_process_report(hxt, rx + 5, n - 2);
++    hxt->ip8_sumbad = 0;
+     return 0;
+ }
+ 
+@@ -698,6 +705,12 @@
+             return len ? 0 : -ENODATA;
+         }
+     }
++    if(hxt->ip8_sumbad >= 3) {
++        hxt->read_tag = !hxt->read_tag;
++        hxt->ip8_sumbad = 0;
++        hxt->ip8_skips++;
++        ip8_last_ok = true;
++    }
+     return ret;
+ }
+ 
+@@ -726,7 +739,7 @@
+ {
+     struct hx_touch_data *hxt = spi_get_drvdata(to_spi_device(dev));
+ 
+-    return sysfs_emit(buf, "ok=%u bad=%u e1=%u shift=%u down=%u csum=%u tag=%u edge=%u polls=%u\n", hxt->ip8_ok, hxt->ip8_bad, hxt->ip8_e1, hxt->ip8_shift, hxt->ip8_down, hxt->ip8_csum, hxt->read_tag, hxt->ip8_edge, hxt->ip8_polls);
++    return sysfs_emit(buf, "ok=%u bad=%u e1=%u shift=%u down=%u csum=%u tag=%u edge=%u polls=%u skips=%u\n", hxt->ip8_ok, hxt->ip8_bad, hxt->ip8_e1, hxt->ip8_shift, hxt->ip8_down, hxt->ip8_csum, hxt->read_tag, hxt->ip8_edge, hxt->ip8_polls, hxt->ip8_skips);
+ }
+ static DEVICE_ATTR_RO(ip8_stats);
+ 
+@@ -910,14 +923,26 @@
+ 
+ static void hx_touch_ip8_poll(struct work_struct *work)
+ {
++    bool quiet = false;
+     struct hx_touch_data *hxt = container_of(to_delayed_work(work), struct hx_touch_data, ip8_poll);
+ 
+     if(!hxt->misc_dev_inuse)
+         return;
+-    if(hxt->ready && (ip8_poll_always || gpiod_get_value(hxt->gpiod_irq))) {
++    if(hxt->ip8_seen != hxt->ip8_ok) {
++        hxt->ip8_seen = hxt->ip8_ok;
++        hxt->ip8_quiet = jiffies;
++        hxt->ip8_quiet_n = 0;
++    } else if(ip8_quiet_ms && time_after(jiffies, hxt->ip8_quiet + msecs_to_jiffies(ip8_quiet_ms))) {
++        quiet = true;
++        if(++hxt->ip8_quiet_n >= 3) {
++            hxt->ip8_quiet = jiffies;
++            hxt->ip8_quiet_n = 0;
++        }
++    }
++    if(hxt->ready && (ip8_poll_always || quiet || gpiod_get_value(hxt->gpiod_irq))) {
+         mutex_lock(&hxt->mutex);
+         if(hxt->ready) {
+-            if(ip8_poll_always)
++            if(ip8_poll_always || quiet)
+                 hxt->ip8_polls++;
+             hx_touch_read_all_reports(hxt);
+         }
+@@ -1456,11 +1481,39 @@
+         dev_warn(&spi->dev, "removed with /dev/hx-touch open: the digitizer is left as it is\n");
+ }
+ 
++/*
++ * The poll work runs on system_wq, which system sleep does not freeze. Left
++ * running, it would read reports over SPI once a finger is on the screen
++ * after the SPI controller is suspended, and the access hangs the CPU. Stop
++ * it before the controller suspends and restart it on resume.
++ */
++static int hx_touch_suspend(struct device *dev)
++{
++    struct hx_touch_data *hxt = dev_get_drvdata(dev);
++
++    hxt->ip8_poll_stopped = hxt->misc_dev_inuse;
++    cancel_delayed_work_sync(&hxt->ip8_poll);
++    return 0;
++}
++
++static int hx_touch_resume(struct device *dev)
++{
++    struct hx_touch_data *hxt = dev_get_drvdata(dev);
++
++    if (hxt->ip8_poll_stopped && hxt->misc_dev_inuse)
++        schedule_delayed_work(&hxt->ip8_poll, msecs_to_jiffies(2));
++    hxt->ip8_poll_stopped = false;
++    return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(hx_touch_pm_ops, hx_touch_suspend, hx_touch_resume);
++
+ static struct spi_driver hx_touch_spi_driver = {
+     .driver = {
+         .name = "hx-touch",
+         .of_match_table = of_match_ptr(hx_touch_of_match),
+         .suppress_bind_attrs = true,
++        .pm = pm_sleep_ptr(&hx_touch_pm_ops),
+     },
+     .probe = hx_touch_spi_probe,
+     .remove = hx_touch_spi_remove,
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+index 46d20be78..742e8a6a5 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -8,6 +8,7 @@
+ #include <linux/kernel.h>
+ #include <linux/etherdevice.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/unaligned.h>
+ #include <linux/vmalloc.h>
+ #include <net/cfg80211.h>
+@@ -4276,6 +4277,12 @@ static int brcmf_keepalive_start(struct brcmf_if *ifp, unsigned int interval)
+ 	return ret;
+ }
+ 
++static bool brcmf_ip8_stay_assoc(struct brcmf_if *ifp)
++{
++	return of_machine_is_compatible("apple,t8015") &&
++	       !brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL);
++}
++
+ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
+ 				  struct cfg80211_wowlan *wowl)
+ {
+@@ -4319,6 +4326,8 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
+ 		/* Configure MPC */
+ 		brcmf_set_mpc(ifp, 1);
+ 
++	} else if (brcmf_ip8_stay_assoc(ifp)) {
++		brcmf_keepalive_start(ifp, 30);
+ 	} else {
+ 		/* Configure WOWL parameters */
+ 		brcmf_configure_wowl(cfg, ifp, wowl);
+@@ -7638,6 +7647,10 @@ static const struct wiphy_wowlan_support brcmf_wowlan_support = {
+ };
+ #endif
+ 
++static const struct wiphy_wowlan_support brcmf_ip8_wowlan_support = {
++	.flags = WIPHY_WOWLAN_ANY,
++};
++
+ static void brcmf_wiphy_wowl_params(struct wiphy *wiphy, struct brcmf_if *ifp)
+ {
+ #ifdef CONFIG_PM
+@@ -7756,6 +7769,8 @@ static int brcmf_setup_wiphy(struct wiphy *wiphy, struct brcmf_if *ifp)
+ 
+ 	if (brcmf_feat_is_enabled(ifp, BRCMF_FEAT_WOWL))
+ 		brcmf_wiphy_wowl_params(wiphy, ifp);
++	else if (brcmf_ip8_stay_assoc(ifp))
++		wiphy->wowlan = &brcmf_ip8_wowlan_support;
+ 	err = brcmf_fil_cmd_data_get(ifp, BRCMF_C_GET_BANDLIST, &bandlist,
+ 				     sizeof(bandlist));
+ 	if (err) {
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+index 5926fd89c..d6c132d5d 100644
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/pcie.c
+@@ -2729,6 +2729,25 @@ brcmf_pcie_remove(struct pci_dev *pdev)
+ #ifdef CONFIG_PM
+ 
+ 
++/* hold packets and neighbour probes over sleep */
++static void brcmf_pcie_ip8_present(struct brcmf_bus *bus, bool on)
++{
++	struct net_device *ndev;
++	int i;
++
++	if (!bus->drvr)
++		return;
++	for (i = 0; i < BRCMF_MAX_IFS; i++) {
++		if (!bus->drvr->iflist[i] || !bus->drvr->iflist[i]->ndev)
++			continue;
++		ndev = bus->drvr->iflist[i]->ndev;
++		if (on)
++			netif_device_attach(ndev);
++		else
++			netif_device_detach(ndev);
++	}
++}
++
+ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ {
+ 	struct brcmf_pciedev_info *devinfo;
+@@ -2739,6 +2758,15 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
+ 	bus = dev_get_drvdata(dev);
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 
++	if (of_machine_is_compatible("apple,t8015")) {
++		brcmf_pcie_fwcon_timer(devinfo, false);
++		brcmf_pcie_ip8_present(bus, false);
++		brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
++		brcmf_pcie_intr_disable(devinfo);
++		pci_save_state(devinfo->pdev);
++		return 0;
++	}
++
+ 	/* Lost over an earlier sleep, see brcmf_pcie_pm_leave_D3() */
+ 	if (!pci_device_is_present(devinfo->pdev))
+ 		return 0;
+@@ -2776,6 +2804,15 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
+ 	devinfo = bus->bus_priv.pcie->devinfo;
+ 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
+ 
++	if (of_machine_is_compatible("apple,t8015")) {
++		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
++		brcmf_pcie_intr_enable(devinfo);
++		brcmf_pcie_hostready(devinfo);
++		brcmf_pcie_ip8_present(bus, true);
++		brcmf_pcie_fwcon_timer(devinfo, true);
++		return 0;
++	}
++
+ 	/*
+ 	 * The host bridge could not bring the link back. Any BAR access now
+ 	 * could stall the CPU, so stay down; with the bus down, firmware
+diff --git a/drivers/nvme/host/apple.c b/drivers/nvme/host/apple.c
+index c63e28c75..7168d2a3e 100644
+--- a/drivers/nvme/host/apple.c
++++ b/drivers/nvme/host/apple.c
+@@ -1675,7 +1675,9 @@ static int apple_nvme_resume(struct device *dev)
+ {
+ 	struct apple_nvme *anv = dev_get_drvdata(dev);
+ 
+-	return nvme_reset_ctrl(&anv->ctrl);
++	/* finish the reset before the system may sleep again */
++	nvme_reset_ctrl_sync(&anv->ctrl);
++	return 0;
+ }
+ 
+ static int apple_nvme_suspend(struct device *dev)
+@@ -1683,6 +1685,7 @@ static int apple_nvme_suspend(struct device *dev)
+ 	struct apple_nvme *anv = dev_get_drvdata(dev);
+ 	int ret = 0;
+ 
++	flush_work(&anv->ctrl.reset_work);
+ 	apple_nvme_disable(anv, true);
+ 
+ 	if (apple_rtkit_is_running(anv->rtk)) {
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 4018dc6dd..c78b30bda 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -2106,6 +2106,13 @@ config RTC_DRV_WILCO_EC
+ 	  This can also be built as a module. If so, the module will
+ 	  be named "rtc_wilco_ec".
+ 
++config RTC_DRV_IP8_ALARM
++	tristate "iPhone 8 wake alarm"
++	depends on ARCH_APPLE || COMPILE_TEST
++	help
++	  A wake alarm for Apple A11 phones. It wakes the system from
++	  s2idle with a timer so Android alarms work while asleep.
++
+ config RTC_DRV_MACSMC
+ 	tristate "Apple Mac System Management Controller RTC"
+ 	depends on MFD_MACSMC
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index a93aa4811..a5cca3f4b 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -95,6 +95,7 @@ obj-$(CONFIG_RTC_DRV_M48T35)	+= rtc-m48t35.o
+ obj-$(CONFIG_RTC_DRV_M48T59)	+= rtc-m48t59.o
+ obj-$(CONFIG_RTC_DRV_M48T86)	+= rtc-m48t86.o
+ obj-$(CONFIG_RTC_DRV_MA35D1)	+= rtc-ma35d1.o
++obj-$(CONFIG_RTC_DRV_IP8_ALARM)	+= rtc-ip8-alarm.o
+ obj-$(CONFIG_RTC_DRV_MACSMC)	+= rtc-macsmc.o
+ obj-$(CONFIG_RTC_DRV_MAX31335)	+= rtc-max31335.o
+ obj-$(CONFIG_RTC_DRV_MAX6900)	+= rtc-max6900.o
+diff --git a/drivers/rtc/rtc-ip8-alarm.c b/drivers/rtc/rtc-ip8-alarm.c
+new file mode 100644
+index 000000000..c8b686ccf
+--- /dev/null
++++ b/drivers/rtc/rtc-ip8-alarm.c
+@@ -0,0 +1,125 @@
++#include <linux/hrtimer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/rtc.h>
++
++struct ip8_alarm {
++	struct rtc_device *rtc;
++	struct device *dev;
++	struct hrtimer timer;
++	time64_t when;
++	bool enabled;
++};
++
++static enum hrtimer_restart ip8_alarm_fire(struct hrtimer *t)
++{
++	struct ip8_alarm *a = container_of(t, struct ip8_alarm, timer);
++
++	pm_wakeup_dev_event(a->dev, 0, true);
++	rtc_update_irq(a->rtc, 1, RTC_AF | RTC_IRQF);
++	return HRTIMER_NORESTART;
++}
++
++static void ip8_alarm_arm(struct ip8_alarm *a)
++{
++	hrtimer_cancel(&a->timer);
++	if (a->enabled)
++		hrtimer_start(&a->timer, ktime_set(a->when, 0), HRTIMER_MODE_ABS);
++}
++
++static int ip8_alarm_read_time(struct device *dev, struct rtc_time *tm)
++{
++	rtc_time64_to_tm(ktime_get_real_seconds(), tm);
++	return 0;
++}
++
++static int ip8_alarm_read_alarm(struct device *dev, struct rtc_wkalrm *w)
++{
++	struct ip8_alarm *a = dev_get_drvdata(dev);
++
++	rtc_time64_to_tm(a->when, &w->time);
++	w->enabled = a->enabled;
++	w->pending = a->enabled && ktime_get_real_seconds() >= a->when;
++	return 0;
++}
++
++static int ip8_alarm_set_alarm(struct device *dev, struct rtc_wkalrm *w)
++{
++	struct ip8_alarm *a = dev_get_drvdata(dev);
++
++	a->when = rtc_tm_to_time64(&w->time);
++	a->enabled = w->enabled;
++	ip8_alarm_arm(a);
++	return 0;
++}
++
++static int ip8_alarm_irq_enable(struct device *dev, unsigned int on)
++{
++	struct ip8_alarm *a = dev_get_drvdata(dev);
++
++	a->enabled = on;
++	ip8_alarm_arm(a);
++	return 0;
++}
++
++static const struct rtc_class_ops ip8_alarm_ops = {
++	.read_time = ip8_alarm_read_time,
++	.read_alarm = ip8_alarm_read_alarm,
++	.set_alarm = ip8_alarm_set_alarm,
++	.alarm_irq_enable = ip8_alarm_irq_enable,
++};
++
++static int ip8_alarm_probe(struct platform_device *pdev)
++{
++	struct ip8_alarm *a;
++
++	a = devm_kzalloc(&pdev->dev, sizeof(*a), GFP_KERNEL);
++	if (!a)
++		return -ENOMEM;
++	a->dev = &pdev->dev;
++	hrtimer_setup(&a->timer, ip8_alarm_fire, CLOCK_REALTIME, HRTIMER_MODE_ABS);
++	platform_set_drvdata(pdev, a);
++	device_init_wakeup(&pdev->dev, true);
++	a->rtc = devm_rtc_allocate_device(&pdev->dev);
++	if (IS_ERR(a->rtc))
++		return PTR_ERR(a->rtc);
++	a->rtc->ops = &ip8_alarm_ops;
++	a->rtc->range_max = U32_MAX;
++	return devm_rtc_register_device(a->rtc);
++}
++
++static void ip8_alarm_remove(struct platform_device *pdev)
++{
++	struct ip8_alarm *a = platform_get_drvdata(pdev);
++
++	hrtimer_cancel(&a->timer);
++}
++
++static struct platform_driver ip8_alarm_driver = {
++	.probe = ip8_alarm_probe,
++	.remove = ip8_alarm_remove,
++	.driver = { .name = "ip8-alarm" },
++};
++
++static struct platform_device *ip8_alarm_pdev;
++
++static int __init ip8_alarm_init(void)
++{
++	int ret;
++
++	if (!of_machine_is_compatible("apple,t8015"))
++		return 0;
++	ret = platform_driver_register(&ip8_alarm_driver);
++	if (ret)
++		return ret;
++	ip8_alarm_pdev = platform_device_register_simple("ip8-alarm", -1, NULL, 0);
++	if (IS_ERR(ip8_alarm_pdev)) {
++		platform_driver_unregister(&ip8_alarm_driver);
++		return PTR_ERR(ip8_alarm_pdev);
++	}
++	return 0;
++}
++device_initcall(ip8_alarm_init);
++MODULE_LICENSE("GPL");
+diff --git a/net/core/neighbour.c b/net/core/neighbour.c
+index 1349c0eed..de8829729 100644
+--- a/net/core/neighbour.c
++++ b/net/core/neighbour.c
+@@ -1114,6 +1114,13 @@ static void neigh_timer_handler(struct timer_list *t)
+ 	if (!(state & NUD_IN_TIMER))
+ 		goto out;
+ 
++	/* the device sleeps: do not count probes that cannot be answered */
++	if (!netif_device_present(neigh->dev)) {
++		if (!mod_timer(&neigh->timer, now + 5 * HZ))
++			neigh_hold(neigh);
++		goto out;
++	}
++
+ 	if (state & NUD_REACHABLE) {
+ 		if (time_before_eq(now,
+ 				   neigh->confirmed + neigh->parms->reachable_time)) {

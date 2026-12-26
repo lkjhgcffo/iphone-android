@@ -1,3 +1,255 @@
+diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
+index 8513d51..a3020bc 100644
+--- a/src/gallium/drivers/xdroid/xd_draw.c
++++ b/src/gallium/drivers/xdroid/xd_draw.c
+@@ -481,7 +481,7 @@ push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const stru
+               uint8_t *data, unsigned *size, int *mem_ptr, uint32_t *mem_off)
+ {
+    const unsigned base = sh->ul.base;
+-   const unsigned n = MIN2(cb->size, base < XD_PUSH_MAX ? XD_PUSH_MAX - base : 0);
++   const unsigned n = sh->ul.raw ? MIN2(cb->size, base < XD_PUSH_MAX ? XD_PUSH_MAX - base : 0) : 0;
+ 
+    memset(data, 0, base);
+    memcpy(data + base, cb->data, n);
+@@ -496,6 +496,44 @@ push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const stru
+    }
+ }
+ 
++/* the constants pushed word by word (xd_gl.h hoist) */
++static void
++push_hoisted(struct xd_context *ctx, const struct xd_gfx_shader *sh, mesa_shader_stage stage,
++             uint8_t *data, unsigned *size)
++{
++   const struct xd_uniform_layout *l = &sh->ul;
++
++   if (!l->nhoist)
++      return;
++   for (unsigned i = 0, n; i < l->nhoist; i += n) {
++      const uint32_t s = l->hoist_src[i];
++      const unsigned buf = XD_HOIST_BUF(s), off = XD_HOIST_OFF(s);
++      const uint8_t *from = NULL;
++      unsigned have = 0;
++
++      for (n = 1; i + n < l->nhoist && l->hoist_src[i + n] == s + 4 * n;)
++         ++n;
++      if (!buf) {
++         from = (const uint8_t *)ctx->cb[stage].data;
++         have = ctx->cb[stage].size;
++      } else if (ctx->ubo[stage][buf].res) {
++         const struct xd_ubo *u = &ctx->ubo[stage][buf];
++         struct xd_resource *res = xd_resource(u->res);
++         if (res->write_point) {   /* captured by transform feedback */
++            xd_wait_point(xd_dev(&ctx->base), res->write_point, -1);
++            res->write_point = 0;
++         }
++         from = (const uint8_t *)res->bo->map + u->offset;
++         have = u->size;
++      }
++      const unsigned bytes = off < have ? MIN2(4 * n, have - off) : 0;
++      if (bytes)
++         memcpy(data + l->hoist + 4 * i, from + off, bytes);
++      memset(data + l->hoist + 4 * i + bytes, 0, 4 * n - bytes);
++   }
++   *size = MAX2(*size, l->hoist + 4 * l->nhoist);
++}
++
+ /* the pass reads this buffer at the address recorded now (a write to it
+  * before the pass runs gets new storage: xd_buffer_map) */
+ static void
+@@ -606,6 +644,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+        * gradients (an explicit-LOD sample), before the uniform layout
+        * reserves the size its query reads */
+       NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txd_cube_map = true });
++      NIR_PASS(_, nir, nir_opt_constant_folding);
+       if (nir->info.stage == MESA_SHADER_VERTEX) {
+          struct xd_vertex_layout all4;
+          nir_shader *probe;
+@@ -1806,6 +1845,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+                     &d.fcb.mem_ptr, &d.fcb.mem_off);
+       push_ubos(ctx, ctx->vs, MESA_SHADER_VERTEX, &d.vcb.ubo_ptr, &d.vcb.ubo_off, &d.vcb.size);
+       push_ubos(ctx, ctx->fs, MESA_SHADER_FRAGMENT, &d.fcb.ubo_ptr, &d.fcb.ubo_off, &d.fcb.size);
++      push_hoisted(ctx, ctx->vs, MESA_SHADER_VERTEX, vdata, &d.vcb.size);
++      push_hoisted(ctx, ctx->fs, MESA_SHADER_FRAGMENT, fdata, &d.fcb.size);
+       /* gl_FrontFacing: the hardware's front (sr62 clear) is a clockwise
+        * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
+        * with counter-clockwise fronts (xd_create_rasterizer_state);
+diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
+index a81115a..40e12eb 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.c
++++ b/src/gallium/drivers/xdroid/xd_gl.c
+@@ -92,6 +92,100 @@ scan_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    return false;
+ }
+ 
++/* a constant load at a fixed place: its first word (XD_HOIST_SRC) */
++static bool
++hoist_place(nir_intrinsic_instr *intr, bool raw, uint32_t *src)
++{
++   if (intr->intrinsic == nir_intrinsic_load_uniform) {
++      if (raw || intr->def.bit_size != 32 || !nir_src_is_const(intr->src[0]))
++         return false;
++      const uint64_t off = 4ull * (nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0]));
++      if (off + 16 > 0xffffff)
++         return false;
++      *src = XD_HOIST_SRC(0, off);
++      return true;
++   }
++   if (intr->intrinsic == nir_intrinsic_load_ubo) {
++      if (intr->def.bit_size != 32 || !nir_src_is_const(intr->src[0]) ||
++          !nir_src_is_const(intr->src[1]))
++         return false;
++      const uint64_t block = nir_src_as_uint(intr->src[0]), off = nir_src_as_uint(intr->src[1]);
++      if (block + 1 >= XD_MAX_UBOS || off % 4 || off + 16 > 0xffffff)
++         return false;
++      *src = XD_HOIST_SRC(1 + block, off);
++      return true;
++   }
++   return false;
++}
++
++static int
++hoist_find(const struct xd_uniform_layout *l, uint32_t src)
++{
++   for (unsigned i = 0; i < l->nhoist; ++i)
++      if (l->hoist_src[i] == src)
++         return i;
++   return -1;
++}
++
++/* every word of the load that is read has a place */
++static bool
++hoisted(const struct xd_uniform_layout *l, nir_intrinsic_instr *intr, uint32_t *src)
++{
++   if (!l->nhoist || !hoist_place(intr, l->raw, src))
++      return false;
++   u_foreach_bit(i, nir_def_components_read(&intr->def)) {
++      if (hoist_find(l, *src + 4 * i) < 0)
++         return false;
++   }
++   return true;
++}
++
++static int
++hoist_cmp(const void *a, const void *b)
++{
++   const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
++   return x < y ? -1 : x > y;
++}
++
++static bool
++collect_hoist(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct xd_uniform_layout *l = data;
++   const unsigned room = l->hoist < XD_PUSH_MAX ? (XD_PUSH_MAX - l->hoist) / 4 : 0;
++   uint32_t src, add[NIR_MAX_VEC_COMPONENTS];
++   unsigned n = 0;
++
++   if (!hoist_place(intr, l->raw, &src))
++      return false;
++   u_foreach_bit(i, nir_def_components_read(&intr->def)) {
++      if (hoist_find(l, src + 4 * i) < 0)
++         add[n++] = src + 4 * i;
++   }
++   if (l->nhoist + n > room)
++      return false;
++   memcpy(&l->hoist_src[l->nhoist], add, 4 * n);
++   l->nhoist += n;
++   return false;
++}
++
++struct hoist_rest {
++   const struct xd_uniform_layout *l;
++   bool uniform, ubo;   /* loads that still need the memory address, the table */
++};
++
++static bool
++scan_rest(nir_builder *b, nir_intrinsic_instr *intr, void *data)
++{
++   struct hoist_rest *r = data;
++   uint32_t src;
++
++   if (intr->intrinsic == nir_intrinsic_load_uniform && !hoisted(r->l, intr, &src))
++      r->uniform = true;
++   if (intr->intrinsic == nir_intrinsic_load_ubo && !hoisted(r->l, intr, &src))
++      r->ubo = true;
++   return false;
++}
++
+ /*
+  * The uniforms' place: push constants after the shader's own block
+  * (the vertex shader's draw block and attributes), in the 512 bytes of
+@@ -225,6 +319,21 @@ xd_gl_uniform_layout(nir_shader *nir)
+       ul.l.mem_ptr = ul.l.base;
+       ul.l.base += 16;
+    }
++   ul.l.raw = ul.l.base + ul.size <= XD_PUSH_MAX;
++   ul.l.hoist = ul.l.base + (ul.l.raw ? align(ul.size, 16) : 0);
++   if (!getenv("XD_NOHOIST"))
++      nir_shader_intrinsics_pass(nir, collect_hoist, nir_metadata_all, &ul.l);
++   if (ul.l.nhoist) {
++      qsort(ul.l.hoist_src, ul.l.nhoist, 4, hoist_cmp);
++      struct hoist_rest r = { .l = &ul.l };
++      nir_shader_intrinsics_pass(nir, scan_rest, nir_metadata_all, &r);
++      if (!r.ubo)
++         ul.l.ubo_ptr = -1;
++      if (!ul.l.raw && !r.uniform)
++         ul.l.mem_ptr = -1;
++   } else {
++      ul.l.raw = true;   /* the first bytes pushed, the rest from memory */
++   }
+    return ul.l;
+ }
+ 
+@@ -233,6 +342,21 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+ {
+    const struct uniform_lower *ul = data;
+    bool direct;
++   uint32_t src;
++
++   if (hoisted(&ul->l, intr, &src)) {
++      b->cursor = nir_before_instr(&intr->instr);
++      nir_def *c[NIR_MAX_VEC_COMPONENTS];
++      const nir_component_mask_t read = nir_def_components_read(&intr->def);
++      for (unsigned i = 0; i < intr->def.num_components; ++i)
++         c[i] = read >> i & 1
++                   ? nir_load_push_constant(b, 1, 32, nir_imm_int(b, 0),
++                                            .base = ul->l.hoist + 4 * hoist_find(&ul->l, src + 4 * i),
++                                            .range = 4)
++                   : nir_undef(b, 1, 32);
++      nir_def_replace(&intr->def, nir_vec(b, c, intr->def.num_components));
++      return true;
++   }
+ 
+    /* gl_FrontFacing: the compiler's (sr62 clear), swapped or forced by the
+     * draw's front-face word */
+@@ -308,7 +432,7 @@ lower_uniform(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+    nir_def *off = nir_imul_imm(b, intr->src[0].ssa, 4);
+    nir_def *v;
+    const unsigned end = uniform_end(intr, &direct);
+-   if (direct && ul->l.base + end <= XD_PUSH_MAX) {
++   if (direct && ul->l.raw && ul->l.base + end <= XD_PUSH_MAX) {
+       v = nir_load_push_constant(b, intr->def.num_components, intr->def.bit_size, off,
+                                  .base = ul->l.base + 4 * nir_intrinsic_base(intr),
+                                  .range = 4 * MAX2(nir_intrinsic_range(intr), 1));
+diff --git a/src/gallium/drivers/xdroid/xd_gl.h b/src/gallium/drivers/xdroid/xd_gl.h
+index c274304..e7743d3 100644
+--- a/src/gallium/drivers/xdroid/xd_gl.h
++++ b/src/gallium/drivers/xdroid/xd_gl.h
+@@ -113,7 +113,14 @@ struct xd_uniform_layout {
+                      * texq + 16 t, the view's width, height, depth or layers, levels
+                      * from its base level (textureSize) */
+    unsigned ntexq;  /* ... how many units */
++   bool raw;        /* the uniforms are pushed whole, from base */
++   /* constants at a fixed place, pushed word by word (sorted) */
++   unsigned hoist, nhoist;
++   uint32_t hoist_src[XD_PUSH_MAX / 4];
+ };
++#define XD_HOIST_SRC(buf, off) ((uint32_t)(buf) << 24 | (off))
++#define XD_HOIST_BUF(s) ((s) >> 24)
++#define XD_HOIST_OFF(s) ((s) & 0xffffff)
+ 
+ /*
+  * Transform feedback in the vertex shader (OpenGL ES 3.0 captures from
 diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
 index 23af95e..0402af1 100644
 --- a/src/gallium/drivers/xdroid/xd_screen.c
@@ -85,3 +337,447 @@ index 44fb32d..1ddd494 100644
     if (is_hal_format_yuv(hnd->hal_format)) {
        int ret = fallback_gralloc_get_yuv_info(gralloc, hnd, out);
        /*
+diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
+index 5386dc0..c73b720 100644
+--- a/src/xdroid/compiler/xd_compile.c
++++ b/src/xdroid/compiler/xd_compile.c
+@@ -530,7 +530,7 @@ xd_preprocess_nir_hook(nir_shader *nir, void (*after_io)(nir_shader *, void *),
+ }
+ 
+ static bool
+-compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug)
++compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug, bool fold)
+ {
+    struct xd_shader s = {.debug = debug, .frag_z_in = out->frag_z, .frag_w_in = out->frag_w,
+                          .rt_count = MIN2(out->rt_count, 8), .rt_nowait = out->rt_nowait,
+@@ -543,6 +543,9 @@ compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug)
+    bool ok = xd_select(nir, &s);
+ 
+    if (ok) {
++      /* positions must not change between programs: no fmadd there */
++      if (fold)
++         xd_fold(&s, nir->info.stage == MESA_SHADER_FRAGMENT);
+       xd_coalesce(&s);
+       xd_insert_waits(&s);
+       if (debug) {
+@@ -644,7 +647,23 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+     * leaving SSA, as nir_schedule requires. */
+    const nir_schedule_options sched = {.threshold = 24};
+    NIR_PASS(_, nir, nir_schedule, &sched);
+-   bool ok = compile_scheduled(nir, out, debug);
++   const bool fold = !getenv("XD_NOFOLD");
++   bool ok = compile_scheduled(nir, out, debug, fold);
++
++   if (fold && (!ok || out->scratch_bytes)) {
++      struct xd_binary again = in;
++
++      again.code = NULL;
++      if (compile_scheduled(nir, &again, debug, false) &&
++          (!ok || again.scratch_bytes < out->scratch_bytes)) {
++         if (ok)
++            free(out->code);
++         *out = again;
++         ok = true;
++      } else {
++         free(again.code);
++      }
++   }
+ 
+    /* It spills: try the program's own order. The schedule can strand
+     * values: Skia's perlin noise computed all 32 sample coordinates, then
+@@ -659,7 +678,7 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+       again.code = NULL;
+       if (debug)
+          fprintf(debug, "-- it %s: the unscheduled order\n", ok ? "spills" : "does not fit");
+-      if (compile_scheduled(plain, &again, debug) &&
++      if (compile_scheduled(plain, &again, debug, false) &&
+           (!ok || again.scratch_bytes < out->scratch_bytes)) {
+          if (ok)
+             free(out->code);
+diff --git a/src/xdroid/compiler/xd_compiler.h b/src/xdroid/compiler/xd_compiler.h
+index 6714058..f21745f 100644
+--- a/src/xdroid/compiler/xd_compiler.h
++++ b/src/xdroid/compiler/xd_compiler.h
+@@ -150,6 +150,7 @@ struct xd_ins {
+    uint8_t smask; /* tile accesses: the samples (0: all, b7 ff) */
+    bool last;
+    bool keep;      /* MOV: a copy the coalescer leaves alone (xd_opt.c) */
++   bool exact;     /* FADD, FMUL: not to be fused */
+ };
+ 
+ struct xd_shader {
+@@ -248,6 +249,7 @@ int xd_io_type_size(const struct glsl_type *type, bool bindless);
+ 
+ /* xd_opt.c */
+ void xd_coalesce(struct xd_shader *s);
++void xd_fold(struct xd_shader *s, bool fuse);
+ 
+ /* xd_pack.c */
+ bool xd_pack(struct xd_shader *s, struct util_dynarray *out);
+diff --git a/src/xdroid/compiler/xd_isel.c b/src/xdroid/compiler/xd_isel.c
+index 64e7c68..48da342 100644
+--- a/src/xdroid/compiler/xd_isel.c
++++ b/src/xdroid/compiler/xd_isel.c
+@@ -67,6 +67,7 @@ struct isel {
+    unsigned depth;    /* ifs between here and the innermost loop */
+    bool in_loop;
+    bool continued;    /* a continue so far in the innermost loop's body */
++   unsigned loop_end; /* the innermost loop's label before its closing while */
+    struct val scratch[32];
+    unsigned next_scratch;
+ 
+@@ -1010,7 +1011,7 @@ select_alu(struct isel *c, nir_alu_instr *alu)
+          break;
+       enum xd_op op = alu->op == nir_op_fmul ? XD_OP_FMUL
+                       : alu->op == nir_op_ffma ? XD_OP_FFMA : XD_OP_FADD;
+-      struct xd_ins t = {.op = op};
++      struct xd_ins t = {.op = op, .exact = alu->exact};
+       if (alu->op == nir_op_fsat) { /* fsat(x) = x + -0, saturated */
+          t.src[0] = fp_operand(c, srcv, false, user);
+          t.src[1] = xd_imm(0x80, 32);
+@@ -1706,6 +1707,56 @@ select_block(struct isel *c, nir_block *block)
+    }
+ }
+ 
++/* worth a jump over it when no thread runs it */
++static bool
++is_long(struct exec_list *list)
++{
++   unsigned n = 0;
++
++   if (getenv("XD_NOSKIP"))
++      return false;
++   foreach_list_typed(nir_cf_node, node, node, list) {
++      if (node->type != nir_cf_node_block)
++         return true;
++      nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
++         if (instr->type == nir_instr_type_tex)
++            return true;
++         n += instr->type == nir_instr_type_alu || instr->type == nir_instr_type_intrinsic;
++      }
++   }
++   return n > 8;
++}
++
++static void
++emit_skip(struct isel *c, unsigned label)
++{
++   struct xd_ins j = {.op = XD_OP_JMP_NONE, .label = label};
++   push(c, &j);
++}
++
++static void
++emit_label(struct isel *c, unsigned label)
++{
++   struct xd_ins l = {.op = XD_OP_LABEL, .label = label};
++   push(c, &l);
++}
++
++/* one side of an if, skipped when no thread takes it */
++static void
++select_side(struct isel *c, struct exec_list *list)
++{
++   const bool skip = is_long(list);
++   const unsigned label = skip ? c->s->nr_labels++ : 0;
++
++   if (skip)
++      emit_skip(c, label);
++   enter_region(c);
++   select_cf_list(c, list);
++   leave_region(c);
++   if (skip)
++      emit_label(c, label);
++}
++
+ static void
+ select_if(struct isel *c, nir_if *nif)
+ {
+@@ -1718,6 +1769,8 @@ select_if(struct isel *c, nir_if *nif)
+       bool then_breaks = only_break(&nif->then_list);
+       if (then_breaks || only_break(&nif->else_list)) {
+          emit_cond_mask(c, cond, XD_MASK_WHILE, 2, then_breaks, NULL);
++         if (!getenv("XD_NOSKIP"))
++            emit_skip(c, c->loop_end);
+          select_cf_list(c, then_breaks ? &nif->else_list : &nif->then_list);
+          return;
+       }
+@@ -1726,15 +1779,11 @@ select_if(struct isel *c, nir_if *nif)
+     * still folded here */
+    emit_if(c, cond, NULL);
+    c->depth++;
+-   enter_region(c);
+-   select_cf_list(c, &nif->then_list);
+-   leave_region(c);
++   select_side(c, &nif->then_list);
+    if (!nir_cf_list_is_empty_block(&nif->else_list)) {
+       /* else: unconditional, pushing 1 (Apple: 26 00 00 00 40 40) */
+       emit_mask(c, XD_MASK_ELSE, 1);
+-      enter_region(c);
+-      select_cf_list(c, &nif->else_list);
+-      leave_region(c);
++      select_side(c, &nif->else_list);
+    }
+    c->depth--;
+    emit_mask(c, XD_MASK_POP, 1);
+@@ -1836,6 +1885,8 @@ select_loop(struct isel *c, nir_loop *loop)
+    struct xd_ins l = {.op = XD_OP_LABEL, .label = label};
+    push(c, &l);
+ 
++   const unsigned outer_end = c->loop_end;
++   c->loop_end = c->s->nr_labels++;
+    unsigned depth = c->depth;
+    bool in_loop = c->in_loop, continued = c->continued;
+    c->depth = 0;
+@@ -1848,6 +1899,8 @@ select_loop(struct isel *c, nir_loop *loop)
+    c->in_loop = in_loop;
+    c->continued = continued;
+ 
++   emit_label(c, c->loop_end);
++   c->loop_end = outer_end;
+    emit_mask(c, XD_MASK_WHILE, 2);
+    struct xd_ins j = {.op = XD_OP_JMP_ANY, .label = label};
+    push(c, &j);
+diff --git a/src/xdroid/compiler/xd_opt.c b/src/xdroid/compiler/xd_opt.c
+index 2a5187d..9fbd3aa 100644
+--- a/src/xdroid/compiler/xd_opt.c
++++ b/src/xdroid/compiler/xd_opt.c
+@@ -190,3 +190,239 @@ xd_coalesce(struct xd_shader *s)
+    free(last_use);
+    free(dead);
+ }
++
++/* folds fp conversions into their users, fuses fmadd, shares constants */
++struct folder {
++   struct xd_shader *s;
++   struct xd_ins *ins;
++   unsigned n;
++   unsigned *defs, *uses;
++   int *def_at;
++   bool *dead;
++};
++
++static void
++count(struct folder *f)
++{
++   memset(f->defs, 0, f->s->nr_ssa * sizeof(unsigned));
++   memset(f->uses, 0, f->s->nr_ssa * sizeof(unsigned));
++   for (unsigned k = 0; k < f->n; ++k) {
++      const struct xd_ins *I = &f->ins[k];
++      if (f->dead[k])
++         continue;
++      if (I->dst.kind == XD_REF_SSA) {
++         f->defs[I->dst.index]++;
++         f->def_at[I->dst.index] = k;
++      }
++      for (unsigned i = 0; i < I->nr_srcs; ++i)
++         if (I->src[i].kind == XD_REF_SSA)
++            f->uses[I->src[i].index]++;
++   }
++}
++
++/* all of a value that one instruction defines: that instruction */
++static struct xd_ins *
++whole_def(const struct folder *f, const xd_ref *r)
++{
++   if (r->kind != XD_REF_SSA || r->offset || f->defs[r->index] != 1 ||
++       f->s->ssa_bits[r->index] != r->bits || f->s->ssa_fixed[r->index] >= 0)
++      return NULL;
++   struct xd_ins *I = &f->ins[f->def_at[r->index]];
++   return I->dst.offset == 0 && I->dst.bits == r->bits ? I : NULL;
++}
++
++/* a value nothing writes again */
++static bool
++stable(const struct folder *f, const xd_ref *r)
++{
++   return r->kind == XD_REF_IMM || (r->kind == XD_REF_SSA && f->defs[r->index] == 1);
++}
++
++/* x + -0: a conversion, a negation */
++static bool
++fp_copy(const struct xd_ins *I)
++{
++   return I->op == XD_OP_FADD && I->nr_srcs == 2 && I->src[0].kind == XD_REF_SSA &&
++          I->src[1].kind == XD_REF_IMM && I->src[1].imm == 0x80 && !I->src[1].neg &&
++          !I->src[1].abs;
++}
++
++static bool
++fp_arith(const struct xd_ins *I)
++{
++   return I->op == XD_OP_FADD || I->op == XD_OP_FMUL || I->op == XD_OP_FFMA;
++}
++
++static bool
++fold_sources(struct folder *f)
++{
++   bool progress = false;
++
++   for (unsigned k = 0; k < f->n; ++k) {
++      struct xd_ins *I = &f->ins[k];
++      const unsigned n = fp_arith(I) ? I->nr_srcs : I->op == XD_OP_FCMPSEL ? 2 : 0;
++      if (f->dead[k])
++         continue;
++      for (unsigned i = 0; i < n; ++i) {
++         const xd_ref r = I->src[i];
++         const struct xd_ins *C = whole_def(f, &r);
++         if (!C || C == I || !fp_copy(C) || C->sat || C->src[0].bits > r.bits ||
++             !stable(f, &C->src[0]))
++            continue;
++         xd_ref x = C->src[0];
++         if (r.abs) {
++            x.abs = true;
++            x.neg = r.neg;
++         } else {
++            x.neg ^= r.neg;
++         }
++         f->uses[r.index]--;
++         f->uses[x.index]++;
++         I->src[i] = x;
++         progress = true;
++      }
++   }
++   return progress;
++}
++
++static bool
++fold_results(struct folder *f)
++{
++   bool progress = false;
++
++   for (unsigned k = 0; k < f->n; ++k) {
++      struct xd_ins *C = &f->ins[k];
++      if (f->dead[k] || !fp_copy(C) || C->dst.kind != XD_REF_SSA || C->dst.bits != 16 ||
++          C->src[0].bits != 32 || C->src[0].neg || C->src[0].abs)
++         continue;
++      struct xd_ins *P = whole_def(f, &C->src[0]);
++      if (!P || P >= C || !fp_arith(P) || f->uses[C->src[0].index] != 1 ||
++          whole_def(f, &C->dst) != C || f->s->ssa_min[C->dst.index])
++         continue;
++      f->defs[P->dst.index] = f->uses[P->dst.index] = 0;
++      P->dst = C->dst;
++      P->sat |= C->sat;
++      f->def_at[C->dst.index] = P - f->ins;
++      f->dead[k] = true;
++      progress = true;
++   }
++   return progress;
++}
++
++static bool
++fuse_products(struct folder *f)
++{
++   bool progress = false;
++
++   for (unsigned k = 0; k < f->n; ++k) {
++      struct xd_ins *I = &f->ins[k];
++      if (f->dead[k] || I->op != XD_OP_FADD || I->nr_srcs != 2 || I->exact || fp_copy(I))
++         continue;
++      for (unsigned i = 0; i < 2; ++i) {
++         const xd_ref r = I->src[i];
++         struct xd_ins *M = whole_def(f, &r);
++         if (!M || M->op != XD_OP_FMUL || M->sat || M->exact || r.abs ||
++             f->uses[r.index] != 1 || M->src[0].kind != XD_REF_SSA ||
++             !stable(f, &M->src[0]) || !stable(f, &M->src[1]))
++            continue;
++         const xd_ref c = I->src[!i];
++         struct xd_ins t = *I;
++         t.op = XD_OP_FFMA;
++         t.nr_srcs = 3;
++         t.src[0] = M->src[0];
++         t.src[0].neg ^= r.neg;
++         t.src[1] = M->src[1];
++         t.src[2] = c;
++         *I = t;
++         f->defs[r.index] = f->uses[r.index] = 0;
++         f->dead[M - f->ins] = true;
++         progress = true;
++         break;
++      }
++   }
++   return progress;
++}
++
++/* the same constant again within a stretch of code */
++static void
++share_constants(struct folder *f)
++{
++   int last[16], nr = 0;
++
++   for (unsigned k = 0; k < f->n; ++k) {
++      struct xd_ins *I = &f->ins[k];
++      if (f->dead[k])
++         continue;
++      if (is_cf(I)) {
++         nr = 0;
++         continue;
++      }
++      if (I->op != XD_OP_MOV_IMM || I->dst.kind != XD_REF_SSA || whole_def(f, &I->dst) != I ||
++          f->s->ssa_min[I->dst.index])
++         continue;
++      bool found = false;
++      for (int j = 0; j < MIN2(nr, 16) && !found; ++j) {
++         const struct xd_ins *P = &f->ins[last[j]];
++         if (k - last[j] > 64 || P->src[0].imm != I->src[0].imm || P->dst.bits != I->dst.bits)
++            continue;
++         rename_reads(f->ins, I->dst.index, P->dst.index, f->n, 0);
++         f->uses[P->dst.index] += f->uses[I->dst.index];
++         f->uses[I->dst.index] = 0;
++         f->defs[I->dst.index] = 0;
++         f->dead[k] = true;
++         found = true;
++      }
++      if (!found)
++         last[nr++ % 16] = k;
++   }
++}
++
++void
++xd_fold(struct xd_shader *s, bool fuse)
++{
++   struct folder f = {.s = s, .ins = util_dynarray_begin(&s->ins),
++                      .n = util_dynarray_num_elements(&s->ins, struct xd_ins)};
++
++   f.defs = calloc(s->nr_ssa + 1, sizeof(unsigned));
++   f.uses = calloc(s->nr_ssa + 1, sizeof(unsigned));
++   f.def_at = calloc(s->nr_ssa + 1, sizeof(int));
++   f.dead = calloc(f.n + 1, sizeof(bool));
++
++   count(&f);
++   for (unsigned round = 0; round < 8; ++round) {
++      bool progress = fold_sources(&f);
++      count(&f);
++      progress |= fold_results(&f);
++      count(&f);
++      if (fuse)
++         progress |= fuse_products(&f);
++      count(&f);
++      /* results nobody reads any more */
++      for (unsigned k = f.n; k-- > 0;) {
++         struct xd_ins *I = &f.ins[k];
++         if (f.dead[k] || !fp_arith(I) || I->dst.kind != XD_REF_SSA || f.uses[I->dst.index] ||
++             s->ssa_fixed[I->dst.index] >= 0)
++            continue;
++         f.dead[k] = true;
++         for (unsigned i = 0; i < I->nr_srcs; ++i)
++            if (I->src[i].kind == XD_REF_SSA)
++               f.uses[I->src[i].index]--;
++         progress = true;
++      }
++      count(&f);
++      if (!progress)
++         break;
++   }
++   share_constants(&f);
++
++   unsigned w = 0;
++   for (unsigned k = 0; k < f.n; ++k)
++      if (!f.dead[k])
++         f.ins[w++] = f.ins[k];
++   s->ins.size = w * sizeof(struct xd_ins);
++
++   free(f.defs);
++   free(f.uses);
++   free(f.def_at);
++   free(f.dead);
++}

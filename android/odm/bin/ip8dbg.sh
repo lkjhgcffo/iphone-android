@@ -18,13 +18,22 @@ L=
 K=
 C=
 M=
+N=
+R=0
 n=0
 while true; do
   [ -n "$(cat $G/UDC 2>/dev/null)" ] || ls /sys/class/udc 2>/dev/null | head -1 > $G/UDC
   if ip link show usb0 >/dev/null 2>&1; then
     ip link set usb0 down
     ip link set usb0 name ip8dbg
+    R=10
   fi
+  B=$(getprop sys.boot_completed)
+  P=$(getprop init.svc_debug_pid.netd)
+  [ "$P" = "$N" ] || R=10
+  N=$P
+  if [ $R -gt 0 ] || [ "$B" != 1 ] || [ $((n % 10)) = 0 ]; then
+  [ $R -gt 0 ] && R=$((R - 1))
   ip link set ip8dbg up 2>/dev/null
   ip -6 addr add fe80::1/64 dev ip8dbg 2>/dev/null
   ip addr add 169.254.42.1/16 dev ip8dbg 2>/dev/null
@@ -37,12 +46,12 @@ while true; do
   done
   ip rule show | grep -q "^99:" || ip rule add from all lookup main pref 99 2>/dev/null
   ip -6 rule show | grep -q "^99:" || ip -6 rule add from all lookup main pref 99 2>/dev/null
+  fi
   if [ -z "$M" ] && mountpoint -q /metadata; then
     rm -rf /metadata/ip8.prev
     [ -d /metadata/ip8 ] && mv /metadata/ip8 /metadata/ip8.prev
     mkdir -p /metadata/ip8 && M=/metadata/ip8
   fi
-  B=$(getprop sys.boot_completed)
   if [ -n "$M" ] && { [ $n -lt 40 ] || [ $((n % 20)) = 0 ]; } && { [ "$B" != 1 ] || [ $((n % 200)) = 0 ]; }; then
     dmesg 2>&1 | tail -c 1000000 > $M/kmsg.tmp && mv $M/kmsg.tmp $M/kmsg.txt
     logcat -d -b all -v threadtime 2>&1 | tail -c 1000000 > $M/logcat.tmp && mv $M/logcat.tmp $M/logcat.txt
@@ -61,16 +70,18 @@ while true; do
     fi
     kill -0 $K 2>/dev/null || { dmesg -w >> /data/ip8/kmsg.txt 2>&1 & K=$!; }
     kill -0 $C 2>/dev/null || { logcat -b all -v threadtime -f /data/ip8/logcat.txt -r 8192 -n 4 2>&1 & C=$!; }
-    getprop > /data/ip8/props.txt 2>/dev/null
-    [ $((n % 10)) = 0 ] && ps -A -o PID,PPID,S,%CPU,RSS,TIME,CMD > /data/ip8/ps.txt 2>&1
+    { [ "$B" != 1 ] || [ $((n % 100)) = 0 ]; } && getprop > /data/ip8/props.txt 2>/dev/null
+    { [ "$B" != 1 ] && [ $((n % 10)) = 0 ] || [ $((n % 100)) = 0 ]; } && ps -A -o PID,PPID,S,%CPU,RSS,TIME,CMD > /data/ip8/ps.txt 2>&1
   fi
+  if [ "$B" != 1 ] || [ $((n % 10)) = 0 ]; then
   S="$(cut -d' ' -f1 /proc/uptime) udc=$(cat $G/UDC 2>/dev/null) usb=$(cat /sys/class/udc/*/state 2>/dev/null) boot=$B zygote=$(getprop init.svc.zygote) sf=$(getprop init.svc.surfaceflinger) data=$(mountpoint -q /data && echo 1)"
   if [ -n "$M" ] && [ $(stat -c %s $M/state.txt 2>/dev/null || echo 0) -gt 500000 ]; then
     tail -c 200000 $M/state.txt > $M/state.tmp && mv $M/state.tmp $M/state.txt
   fi
-  [ -n "$M" ] && [ $((n % 10)) = 0 -o "$B" != 1 ] && echo "$S" >> $M/state.txt
-  [ -n "$L" ] && [ $((n % 10)) = 0 -o "$B" != 1 ] && echo "$S" >> /data/ip8/state.txt
+  [ -n "$M" ] && echo "$S" >> $M/state.txt
+  [ -n "$L" ] && echo "$S" >> /data/ip8/state.txt
   sync
+  fi
   n=$((n + 1))
   sleep 3
 done

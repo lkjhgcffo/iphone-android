@@ -178,16 +178,18 @@ def main():
         open(a[2], 'wb').write(base64.b64decode(re.sub(rb'[^A-Za-z0-9+/=]', b'', b)))
     elif a[0] == 'put':
         r = {}
+        data = open(a[1], 'rb').read()
         nc = 'nc -l -p 2323 < /dev/null' if h == RD else 'toybox nc -l -p 2323'
         c = 'timeout 60 ' + nc + ' > ' + a[2] + '; echo @@$((6*7))P $(wc -c < ' + a[2] + ')'
         t = threading.Thread(target=lambda: r.update(o=talk(h, c, 15, 70, None, rb'@@42P \d+\n')))
         t.start()
         s = conn(h, 2323, 40)
         if s:
-            s.sendall(open(a[1], 'rb').read())
-            s.shutdown(socket.SHUT_WR)
-            s.settimeout(10)
+            s.settimeout(60)
             try:
+                s.sendall(data)
+                s.shutdown(socket.SHUT_WR)
+                s.settimeout(10)
                 while s.recv(4096):
                     pass
             except OSError:
@@ -195,8 +197,9 @@ def main():
             s.close()
         t.join()
         m = re.search(rb'@@42P (\d+)', r.get('o') or b'')
-        print('PUSHED ' + m.group(1).decode() if m else 'push failed')
-        if not m:
+        ok = m and int(m.group(1)) == len(data)
+        print('PUSHED ' + m.group(1).decode() if ok else 'push failed')
+        if not ok:
             sys.exit(1)
 
 

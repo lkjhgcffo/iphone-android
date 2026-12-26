@@ -1,7 +1,7 @@
 #!/system/bin/sh
 D=/data/ip8cam
 [ -f $D/ispprobe.ko ] && [ -f $D/isp-t8015.bin ] || exit 0
-if [ -f $D/external_camera_config.xml ]; then
+if [ -f $D/external_camera_config.xml ] && ! grep -q " /vendor/etc " /proc/mounts; then
   rm -rf $D/vetc
   cp -a /vendor/etc $D/vetc
   cp $D/external_camera_config.xml $D/vetc/
@@ -9,11 +9,16 @@ if [ -f $D/external_camera_config.xml ]; then
   chcon u:object_r:vendor_configs_file:s0 $D/vetc/external_camera_config.xml
   mount -o bind $D/vetc /vendor/etc
 fi
+X=
+case "$(cat /proc/device-tree/compatible)" in
+  *d22*) [ -f $D/try ] && exit 0; X=1; touch $D/try; sync ;;
+esac
 P=/sys/module/firmware_class/parameters/path
 O=$(cat $P)
 echo -n $D/ > $P
-insmod $D/ispprobe.ko step=8 cam=2 v4l2=1 vflip=1 extramask=0x10
+insmod $D/ispprobe.ko step=8 cam=2 v4l2=1 extramask=0x10
 echo -n "$O" > $P
+[ -n "$X" ] && rm -f $D/try
 A=/apex/com.google.emulated.camera.provider.hal/lib64
 L=$A/camera.device-external-impl.so
 P=$A/android.hardware.camera.provider-V1-external-impl.so
@@ -27,10 +32,3 @@ if [ -f $D/camera-provider.so ] && [ "$(sha256sum $P | cut -c1-16)" = 25bf5c4ea7
 fi
 echo 4 > /proc/sys/kernel/printk
 chmod 666 /sys/module/ispprobe/parameters/torch /sys/module/ispprobe/parameters/torch_ma /sys/module/ispprobe/parameters/torch_level
-stop vendor.camera.provider-ext
-start vendor.camera.provider-ext
-sleep 3
-stop cameraserver
-start cameraserver
-sleep 5
-kill $(pidof com.android.systemui)
