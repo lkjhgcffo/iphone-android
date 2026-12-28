@@ -7,7 +7,8 @@ Z=out/cf-16968706.zip
 if [ ! -f $Z ]; then
   P=https://ci.android.com/builds/submitted/16968706/aosp_cf_arm64_only_phone-userdebug/latest/aosp_cf_arm64_only_phone-img-16968706.zip
   U=$(curl -sL "$P" | grep -o 'https://storage.googleapis.com[^"]*' | head -1 | sed 's/\\u0026/\&/g')
-  curl -L -o $Z.part "$U"
+  curl -fL -o $Z.part "$U"
+  unzip -tq $Z.part
   mv $Z.part $Z
 fi
 unzip -o $Z super.img init_boot.img vendor_boot.img -d out

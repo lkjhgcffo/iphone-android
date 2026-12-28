@@ -14,7 +14,7 @@ if [ -z "$ANDROID_NDK" ] && [ "$(uname -s)" = Darwin ]; then
   if [ ! -d ndk/toolchains ]; then
     mkdir -p out
     [ -f out/ndk.dmg ] || curl -fL -o out/ndk.dmg https://dl.google.com/android/repository/android-ndk-r30-darwin.dmg
-    echo "285f6c877b0bdd3986b4549a0157f9ffcb653cecdf107837c19c8af1ceff37da  out/ndk.dmg" | shasum -a 256 -c -
+    echo "285f6c877b0bdd3986b4549a0157f9ffcb653cecdf107837c19c8af1ceff37da  out/ndk.dmg" | shasum -a 256 -c - || { rm -f out/ndk.dmg; exit 1; }
     V=$(hdiutil attach -nobrowse -readonly out/ndk.dmg | awk -F'\t' '/\/Volumes\//{print $NF}' | tail -1)
     rm -rf ndk
     cp -R "$V"/AndroidNDK*.app/Contents/NDK ndk
@@ -43,10 +43,8 @@ TC=$(ls -d "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin | head -1)
 [ "$PM" = brew ] && PATH=$(brew --prefix)/opt/bison/bin:$PATH
 [ "$PM" = port ] && PATH=/opt/local/bin:$PATH
 mkdir -p mesa out/mesa
-if [ ! -d mesa/src/.git ]; then
-  git init -q mesa/src
-  git -C mesa/src remote add origin https://github.com/LineageOS/android_external_mesa
-fi
+[ -d mesa/src/.git ] || git init -q mesa/src
+git -C mesa/src remote get-url origin >/dev/null 2>&1 || git -C mesa/src remote add origin https://github.com/LineageOS/android_external_mesa
 if [ "$(cat mesa/stamp 2>/dev/null)" != "$C $(cat gpu/mesa/*.patch gpu/mesa-ip8.patch | cksum)" ]; then
   git -C mesa/src fetch -q --depth 1 origin $C
   git -C mesa/src checkout -q -f FETCH_HEAD

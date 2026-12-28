@@ -79,8 +79,8 @@ echo "waiting for Android"
 S=$(date +%s)
 i=0
 U=
-while [ $i -lt 120 ]; do
-  sleep 5
+while [ $i -lt 300 ]; do
+  sleep 2
   i=$((i + 1))
   H=$(python3 tools/ip8.py host 2>/dev/null)
   B=
@@ -90,15 +90,15 @@ while [ $i -lt 120 ]; do
     U=1
     echo "phone is on usb"
   fi
-  if [ -n "$H" ] && [ $((i % 6)) = 0 ] && [ -z "$B" ]; then
+  if [ -n "$H" ] && [ $((i % 15)) = 0 ] && [ -z "$B" ]; then
     sh tools/getlogs.sh 5 quick >/dev/null 2>&1
   fi
-  if [ -z "$H" ] && [ $((i % 6)) = 0 ]; then
+  if [ -z "$H" ] && [ $((i % 15)) = 0 ]; then
     host_net_hint
   fi
   if [ -n "$B" ]; then
     if [ -z "$T" ] || sh tools/phone.sh 'test -x /data/ip8touch/hx-touchd && echo T$((1+1))' 2>/dev/null | grep -q T2; then
-      echo "Android is ready"
+      echo "Android is ready ($(($(date +%s) - S))s)"
     else
       sh steps/install-touch.sh && echo "touch installed"
     fi
@@ -111,7 +111,7 @@ while [ $i -lt 120 ]; do
     if [ -n "$G" ] && ! { same out/mesa/libgallium_dri.so /data/ip8gpu/lib/libgallium_dri.so && same out/powervr-t8015.ko /data/ip8gpu/powervr-t8015.ko; }; then
       sh steps/install-gpu.sh && echo "gpu installed"
     fi
-    sleep 20
+    echo "saving logs (about 30s)"
     sh tools/getlogs.sh 30
     exit 0
   fi

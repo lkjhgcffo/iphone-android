@@ -64,7 +64,7 @@ flowchart TD
 | Battery percent | Yes | Yes | - | - |
 | Charging | Yes. Tested near full on a Mac cable. | Should work. Not tested yet. | - | - |
 | Sleep with the screen off | Yes. Wi-Fi stays on. The side button wakes it. It is a light sleep and uses more battery than iOS. | Should work. Not tested yet. | - | - |
-| Heat control with the iOS limits | Yes. It slows the CPU and the GPU down near 80 C. | Should work. Not tested yet. | Not tested | - |
+| Heat control with the iOS limits | Yes. It starts to slow the CPU and the GPU down at about 80 C. Under a heavy load the chip can still get hotter. | Should work. Not tested yet. | Not tested | - |
 | Sound | No | No | - | - |
 | Screen brightness | Yes | Should work. Not tested yet. | - | - |
 | Home button | No | No | - | - |
@@ -112,7 +112,7 @@ cd ~/iphone-android
 sh steps/1-setup-mac.sh
 ```
 
-**1.4** Open System Settings > Privacy & Security. Find **Allow accessories to connect**. Set it to **Always**.
+**1.4** Open System Settings > Privacy & Security. Find **Allow accessories to connect**. Set it to **Always**. You can set it back when you stop using this project.
 
 ### Step 2. Get the Apple files
 
@@ -263,6 +263,8 @@ cd ~/iphone-android
 
 If Android does not start with the GPU use the first start command. The GPU driver comes from [x-droid](https://github.com/martepato/x-droid). Vulkan still runs on the CPU.
 
+**Power off and Restart** in the Android menu only stop Android. The phone then hangs on the last picture. To restart it use the start command and the DFU buttons.
+
 **Flashlight:** swipe down from the top two times. Tap **Flashlight**. Touch and hold it for the brightness slider. **Camera:** open the Camera app. To switch between the rear and the front camera tap the three dots and then the camera icon. Photos are saved in the `Pictures` folder.
 
 **iPhone X:** the camera and the flashlight are not tested yet. They are off until you run `sh steps/install-camera.sh` while Android runs. Then start again.
@@ -277,6 +279,12 @@ cd ~/iphone-android
 
 ```
 git pull
+```
+
+If `git pull` says that your local changes would be overwritten run `git stash` and then `git pull` again.
+
+```
+sh steps/1-setup-mac.sh
 ```
 
 ```
@@ -381,7 +389,7 @@ Every start saves its logs in a zip file. Terminal shows its name at the end. Th
 
 ## Linux (experimental)
 
-> **Tested on a real computer and a real phone.** Linux Mint 22.3 on an x86_64 laptop: steps 1 to 4 and starting Android with the GPU. The build also works on Debian 13. Step 5 (the first install on the phone) was not tested from Linux yet. A Mac is still the main way. If you try Linux please open an issue with the logs zip. Also when it works.
+> **Tested on a real computer and a real phone.** Linux Mint 22.3 on an x86_64 laptop: steps 1 to 4 and starting Android with the GPU. The build also works on Debian 13. Step 5 (the first install on the phone) was done once from Ubuntu but Android stopped at the logo because of a bug in this project. The bug is fixed. The install was not tried again since then. A Mac is still the main way. If you try Linux please open an issue with the logs zip. Also when it works.
 
 ### What you need
 
@@ -467,7 +475,7 @@ The phone screen stays black. The terminal goes on by itself and ends with `Andr
 
 ### Update on Linux
 
-The same as on the Mac. `sh steps/update.sh` runs on your computer.
+The same as on the Mac but run `sh steps/1-setup-linux.sh` instead of `sh steps/1-setup-mac.sh`. `sh steps/update.sh` runs on your computer.
 
 ### Help on Linux
 

@@ -22,9 +22,17 @@ get_ipsw() {
 }
 get_palera1n() {
   if [ ! -x palera1n ]; then
-    if [ "$(uname -m)" = arm64 ]; then P=palera1n-macos-arm64; else P=palera1n-macos-x86_64; fi
-    curl -L -o palera1n https://github.com/palera1n/palera1n/releases/download/v2.4/$P
-    chmod +x palera1n
+    if [ "$(uname -m)" = arm64 ]; then
+      P=palera1n-macos-arm64
+      S=950c357b6ae5df36128f6e42a3c6d371e55aeb69a5afcde276f096276210d0c9
+    else
+      P=palera1n-macos-x86_64
+      S=a1a798c4b9d9f0c74794f7d8c3bd3a4c01eee1c874b4980096d26e9403293047
+    fi
+    curl -fL -o palera1n.part https://github.com/palera1n/palera1n/releases/download/v2.4/$P
+    echo "$S  palera1n.part" | shasum -a 256 -c -
+    chmod +x palera1n.part
+    mv palera1n.part palera1n
   fi
 }
 get_remote_boot() {

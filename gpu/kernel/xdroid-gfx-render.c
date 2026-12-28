@@ -10,9 +10,11 @@
 #ifdef __KERNEL__
 #include <linux/errno.h>
 #include <linux/string.h>
+#include <asm/barrier.h>
 #else
 #include <errno.h>
 #include <string.h>
+#define wmb() __sync_synchronize()
 #endif
 
 /* heap offsets of the GPU page tables (context 0, root at GFX_HEAP_GPU_ROOT) */
@@ -1271,6 +1273,7 @@ void gfx_frame_ta(u8 *heap, u32 k, const u32 mvp[16])
 	put32(heap, GFX_RING0_ENT + 0x20 * e + 0x4, gfx_fw_va(S));
 	put32(heap, GFX_RING0_ENT + 0x20 * e + 0x8, next);
 	put32(heap, GFX_RING0_ENT + 0x20 * e + 0xc, 0);
+	wmb();		/* the entry before the index that covers it */
 	put32(heap, GFX_RING_IDX(0) + 0x20, next);
 }
 
@@ -1300,6 +1303,7 @@ void gfx_frame_3d(u8 *heap, u32 k)
 	put32(heap, GFX_RING1_ENT + 0x20 * e + 0x4, gfx_fw_va(S));
 	put32(heap, GFX_RING1_ENT + 0x20 * e + 0x8, next);
 	put32(heap, GFX_RING1_ENT + 0x20 * e + 0xc, 0);
+	wmb();		/* the entry before the index that covers it */
 	put32(heap, GFX_RING_IDX(1) + 0x20, next);
 }
 
@@ -1395,5 +1399,6 @@ void gfx_compute_submit(u8 *heap, u32 base, u32 ent, u32 k, u64 stream_va)
 	put32(heap, ent + 0x20 * e + 0x4, gfx_fw_va(S));
 	put32(heap, ent + 0x20 * e + 0x8, next);
 	put32(heap, ent + 0x20 * e + 0xc, 0);
+	wmb();		/* the entry before the index that covers it */
 	put32(heap, GFX_RING_IDX(2) + 0x20, next);
 }

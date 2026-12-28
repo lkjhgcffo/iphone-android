@@ -65,7 +65,7 @@ diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm
  
  	/* clocks */
  #if defined CONFIG_OF && defined CONFIG_COMMON_CLK
-@@ -619,6 +621,136 @@
+@@ -619,6 +621,145 @@
  		iounmap(cm);
  }
  
@@ -94,6 +94,7 @@ diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm
 +	unsigned int cur;
 +	unsigned int late;
 +	bool sent;
++	bool stuck;
 +};
 +
 +static void simpledrm_ip8_add(struct drm_rect *r, const struct drm_rect *n)
@@ -113,8 +114,9 @@ diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm
 +	struct simpledrm_ip8 *ip8 = container_of(sysfb, struct simpledrm_device, sysfb)->ip8;
 +	unsigned int i, next = ip8->cur;
 +
-+	if (READ_ONCE(ip8_flip) && ip8->sent && !(readl(ip8->regs + IP8_STATE) & IP8_BUSY) &&
-+	    readl(ip8->gp + IP8_BASE) != ip8->bus[ip8->cur])
++	if (READ_ONCE(ip8_flip) && (ip8->stuck || (ip8->sent &&
++	    !(readl(ip8->regs + IP8_STATE) & IP8_BUSY) &&
++	    readl(ip8->gp + IP8_BASE) != ip8->bus[ip8->cur])))
 +		ip8->late++;
 +	else
 +		ip8->late = 0;
@@ -129,6 +131,11 @@ diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm
 +		next = (ip8->cur + 1) % 3;
 +		if (readl(ip8->gp + IP8_BASE) == ip8->bus[next])
 +			next = (ip8->cur + 2) % 3;
++	} else {
++		/* no flips: draw into the buffer the panel reads */
++		for (i = 0; i < 3; i++)
++			if (readl(ip8->gp + IP8_BASE) == ip8->bus[i])
++				next = i;
 +	}
 +	*damage = ip8->stale[next];
 +	ip8->stale[next] = DRM_RECT_INIT(0, 0, 0, 0);
@@ -142,8 +149,10 @@ diff --git a/drivers/gpu/drm/sysfb/simpledrm.c b/drivers/gpu/drm/sysfb/simpledrm
 +	u32 v;
 +
 +	wmb();
-+	ip8->sent = !readl_poll_timeout(ip8->regs + IP8_STATE, v, !(v & IP8_BUSY), 100, 50000);
-+	if (!ip8->sent)
++	/* still busy after three frames: queue it anyway, this may be the last frame */
++	ip8->stuck = readl_poll_timeout(ip8->regs + IP8_STATE, v, !(v & IP8_BUSY), 100, 50000);
++	ip8->sent = !ip8->stuck;
++	if (ip8->stuck && !READ_ONCE(ip8_flip))
 +		return;
 +	writel(ip8->bus[ip8->cur], ip8->gp + IP8_BASE);
 +	writel(0x1000, ip8->regs + IP8_COMMIT);

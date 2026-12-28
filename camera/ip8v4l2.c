@@ -32,7 +32,7 @@ static int prep_cam = -1;
 static u32 vstage_sz;
 static DEFINE_MUTEX(vc_lock);
 static DEFINE_MUTEX(vc_isp);
-static int torch_on;
+static int torch_on, torch_up;
 static void torch_restore(void);
 static int vtest;
 module_param(vtest, int, 0644);
@@ -538,6 +538,8 @@ static int vc_start(struct vb2_queue *q, unsigned int count)
 		stream_stop();
 		if (idle_off && !torch_on)
 			isp_shutdown();
+		else if (torch_on)
+			torch_up = 1;
 		mutex_unlock(&vc_isp);
 		goto fail;
 	}
@@ -567,6 +569,8 @@ static void vc_stop(struct vb2_queue *q)
 		stream_stop();
 		if (idle_off && !torch_on)
 			isp_shutdown();
+		else if (torch_on)
+			torch_up = 1;
 	}
 	mutex_unlock(&vc_isp);
 	vc_act = NULL;

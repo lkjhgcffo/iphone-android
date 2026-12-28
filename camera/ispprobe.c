@@ -847,6 +847,11 @@ static u32 sm_alloc(u32 size, u32 tag)
 	sf->dma = kvcalloc(sf->n, sizeof(*sf->dma), GFP_KERNEL);
 	if (!sf->pg || !sf->dma)
 		goto fail;
+	sf->iova = sm_next;
+	sf->size = size;
+	sf->tag = tag;
+	sf->busy = 1;
+	sm_next += sf->n * PAGE_SIZE + PAGE_SIZE;
 	nsm++;
 	for (i = 0; i < sf->n; i++) {
 		sf->pg[i] = alloc_page(GFP_KERNEL | __GFP_ZERO);
@@ -858,15 +863,10 @@ static u32 sm_alloc(u32 size, u32 tag)
 			return 1;
 		}
 		for (k = 0; k < PAGE_SIZE; k += SZ_4K)
-			if (dart_map4k(sm_next + i * PAGE_SIZE + k, sf->dma[i] + k))
+			if (dart_map4k(sf->iova + i * PAGE_SIZE + k, sf->dma[i] + k))
 				return 1;
 	}
 	dart_flush();
-	sf->iova = sm_next;
-	sf->size = size;
-	sf->tag = tag;
-	sf->busy = 1;
-	sm_next += sf->n * PAGE_SIZE + PAGE_SIZE;
 	return sf->iova | 1;
 fail:
 	kvfree(sf->pg);
@@ -1858,7 +1858,6 @@ fail:
 
 static int torch_ch;
 module_param(torch_ch, int, 0644);
-static int torch_up;
 
 static void torch_log(const char *what, u32 *pkt, int n, u16 st, int r)
 {

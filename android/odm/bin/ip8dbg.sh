@@ -38,7 +38,7 @@ while true; do
   ip -6 addr add fe80::1/64 dev ip8dbg 2>/dev/null
   ip addr add 169.254.42.1/16 dev ip8dbg 2>/dev/null
   for t in iptables ip6tables; do
-    for p in 23 2323; do
+    for p in 23 2323 5555; do
       $t -w -C INPUT -p tcp --dport $p ! -i ip8dbg -j DROP 2>/dev/null || $t -w -I INPUT 1 -p tcp --dport $p ! -i ip8dbg -j DROP 2>/dev/null
     done
     $t -w -C INPUT -i ip8dbg -j ACCEPT 2>/dev/null || $t -w -I INPUT 1 -i ip8dbg -j ACCEPT 2>/dev/null

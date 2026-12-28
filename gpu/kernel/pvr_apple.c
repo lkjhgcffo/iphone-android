@@ -201,6 +201,8 @@ struct pvr_apple {
 	bool asleep;
 	bool rpm_dropped;
 	bool sys_suspended;	/* system sleep: no wake until resume */
+	bool fender_on;		/* stopped, but Fender state 0 not reached: domain kept on */
+	unsigned int revives;	/* boots tried after a wedge, since the last good one */
 };
 
 static bool pvr_apple_enable;
@@ -1160,11 +1162,14 @@ int pvr_apple_vm_init(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
 	unsigned int i;
 	int err = 0;
 
-	for (i = 0; i < apple->nreserved && !err; i++) {
+	for (i = 0; i < apple->nreserved; i++) {
 		const struct pvr_apple_run *run = &apple->reserved[i];
 
 		err = pvr_vm_map_contig(vm_ctx, run->va, run->pa, run->size,
 					run->flags & GFX_MAP_PM ? DRM_PVR_BO_PM_FW_PROTECT : 0);
+		/* a failed run has undone itself: only the ones before it are mapped */
+		if (err)
+			break;
 	}
 	if (err)
 		while (i--)
@@ -1755,6 +1760,30 @@ static bool pvr_apple_recover(struct pvr_apple *apple)
 	return !r.err;
 }
 
+/*
+ * Before a job: the client's page tables and a clean TLB. A GPU that does not
+ * acknowledge that hangs without the job's fault: restart the firmware, try
+ * once more, and do not report it as a hang (the client is not guilty).
+ */
+static int pvr_apple_enter_vm(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx)
+{
+	int err, tries;
+
+	for (tries = 0; tries < 2; tries++) {
+		err = pvr_apple_switch_vm(apple->pvr_dev, vm_ctx);
+		if (!err)
+			err = pvr_apple_tlb_inval(apple);
+		if (!err)
+			return 0;
+		dev_err(apple->dev, "GPU MMU did not take a client's page tables: %d\n", err);
+		if (!pvr_apple_recover(apple)) {
+			apple->wedged = true;
+			break;
+		}
+	}
+	return -EIO;
+}
+
 /* ---- idle power-off ---- */
 
 /*
@@ -1797,7 +1826,18 @@ static int pvr_apple_sleep(struct pvr_apple *apple)
 	ktime_t start = ktime_get();
 	int perr, serr;
 
-	if (apple->asleep || !apple->booted || !apple->initialized || apple->wedged || apple->cube)
+	/* the last stop left the Fender on: the domain must not go off before it is */
+	if (apple->fender_on) {
+		if (pvr_apple_request_power_state(apple, 0))
+			return -EBUSY;
+		apple->fender_on = false;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 3, 0)
+		apple_rtkit_mbox_stop(apple->rtk);
+#endif
+		return 1;
+	}
+	if (apple->asleep || !apple->booted || !apple->initialized || apple->cube ||
+	    (apple->wedged && !apple->sys_suspended))
 		return 0;
 	pvr_apple_fw_stop(apple, &perr, &serr);
 	apple->asleep = true;
@@ -1809,6 +1849,7 @@ static int pvr_apple_sleep(struct pvr_apple *apple)
 	 * and the next job restarts the firmware under it.
 	 */
 	if (perr) {
+		apple->fender_on = true;
 		dev_warn(apple->dev, "GPU powered down, but Fender state 0 not reached (%d): GFX domain kept on\n",
 			 perr);
 		return -EBUSY;
@@ -1860,6 +1901,7 @@ static int pvr_apple_boot_fresh(struct pvr_apple *apple)
 
 	if (!apple->fw_image)
 		return -ENODEV;
+	apple->fender_on = false;
 	/* the mailbox was stopped with the firmware: RTKit starts it again */
 	err = apple_rtkit_reinit(apple->rtk);
 	if (err)
@@ -1950,6 +1992,7 @@ static int pvr_apple_wake(struct pvr_apple *apple)
 		apple->wedged = true;
 		return w.err;
 	}
+	apple->revives = 0;
 	pvr_apple_wakes++;
 	pvr_apple_wake_us = ktime_us_delta(ktime_get(), start);
 	dev_dbg(apple->dev, "GPU powered up for a job (%u us)\n", pvr_apple_wake_us);
@@ -1992,9 +2035,13 @@ int pvr_apple_suspend(struct pvr_device *pvr_dev)
 	if (pvr_apple_sleep(apple) < 0 || apple->booted) {
 		apple->sys_suspended = false;
 		err = -EBUSY;
-	} else if (!apple->rpm_dropped) {
-		apple->rpm_dropped = true;
-		put = true;
+	} else {
+		if (apple->wedged)
+			apple->asleep = true;	/* stopped: pvr_apple_resume() may try it again */
+		if (!apple->rpm_dropped) {
+			apple->rpm_dropped = true;
+			put = true;
+		}
 	}
 	mutex_unlock(&apple->job_lock);
 	if (put)
@@ -2019,6 +2066,11 @@ void pvr_apple_resume(struct pvr_device *pvr_dev)
 		return;
 	mutex_lock(&apple->job_lock);
 	apple->sys_suspended = false;
+	/* a GPU given up on was stopped for the sleep: the next job boots it afresh */
+	if (apple->wedged && apple->asleep && apple->revives < 3) {
+		apple->revives++;
+		apple->wedged = false;
+	}
 	mutex_unlock(&apple->job_lock);
 	if (apple->sched_ready)
 		drm_sched_wqueue_start(&apple->sched);
@@ -2228,7 +2280,6 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
 			    const struct gfx_target *t, const u32 rgba[4], u64 stream_va,
 			    u64 target_va)
 {
-	struct pvr_device *pvr_dev = apple->pvr_dev;
 	s64 ta_us = 0, d3_us = 0;
 	u32 k;
 	int err;
@@ -2242,9 +2293,7 @@ static int pvr_apple_render(struct pvr_apple *apple, struct pvr_vm_context *vm_c
 	else if (apple->cube)
 		err = -EBUSY;
 	else
-		err = pvr_apple_switch_vm(pvr_dev, vm_ctx);
-	if (!err)
-		err = pvr_apple_tlb_inval(apple);
+		err = pvr_apple_enter_vm(apple, vm_ctx);
 	if (!err) {
 		k = apple->next_frame++;
 		gfx_client_frame(apple->heap, k, t, rgba, stream_va, target_va);
@@ -2312,7 +2361,6 @@ static void pvr_apple_compute_dump(struct pvr_apple *apple)
 static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx,
 			     u64 stream_va)
 {
-	struct pvr_device *pvr_dev = apple->pvr_dev;
 	s64 us = 0;
 	u32 k;
 	int err;
@@ -2324,9 +2372,7 @@ static int pvr_apple_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_
 	else if (apple->cube)
 		err = -EBUSY;
 	else
-		err = pvr_apple_switch_vm(pvr_dev, vm_ctx);
-	if (!err)
-		err = pvr_apple_tlb_inval(apple);
+		err = pvr_apple_enter_vm(apple, vm_ctx);
 	if (!err) {
 		k = apple->next_compute++;
 		gfx_compute_submit(apple->heap, GFX_COMPUTE_BASE, GFX_RING2_ENT, k, stream_va);
@@ -2385,6 +2431,7 @@ static void pvr_apple_guilt_put(struct pvr_apple_guilt *g)
 /* A context's entity on the Apple scheduler, with its guilt. */
 struct pvr_apple_entity {
 	struct drm_sched_entity base;
+	struct mutex submit_lock;	/* arm to push: the fences in order */
 	struct pvr_apple_guilt *guilt;
 };
 
@@ -2510,6 +2557,7 @@ int pvr_apple_context_init(struct pvr_context *ctx)
 		return -ENOMEM;
 	}
 	refcount_set(&e->guilt->ref, 1);
+	mutex_init(&e->submit_lock);
 	err = drm_sched_entity_init(&e->base, DRM_SCHED_PRIORITY_NORMAL, &sched, 1,
 				    &e->guilt->hung);
 	if (err) {
@@ -2545,6 +2593,7 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
 			       const struct gfx_target *t, const struct pvr_apple_compute *c)
 {
 	struct drm_pvr_sync_op *sync_ops = NULL;
+	struct pvr_apple_entity *entity;
 	struct pvr_apple_guilt *guilt;
 	struct pvr_apple_job *job;
 	struct pvr_context *ctx;
@@ -2565,7 +2614,8 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
 	 * synchronous path does (apple_hung): its later jobs would be dropped
 	 * silently, and the client would never learn its renders fail.
 	 */
-	guilt = container_of(ctx->apple_entity, struct pvr_apple_entity, base)->guilt;
+	entity = container_of(ctx->apple_entity, struct pvr_apple_entity, base);
+	guilt = entity->guilt;
 	if (atomic_read(&guilt->hung)) {
 		err = -EIO;
 		goto out_put_ctx;
@@ -2610,6 +2660,7 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
 	if (!err)
 		err = pvr_sync_add_deps_to_job(pvr_file, &job->base, args->sync_ops.count,
 					       sync_ops, &signal_array);
+	mutex_lock(&entity->submit_lock);
 	if (!err) {
 		drm_sched_job_arm(&job->base);
 		err = pvr_sync_signal_array_update_fences(&signal_array, args->sync_ops.count,
@@ -2625,6 +2676,7 @@ static int pvr_apple_queue_job(struct pvr_device *pvr_dev, struct pvr_file *pvr_
 		drm_sched_entity_push_job(&job->base);
 		pvr_sync_signal_array_push_fences(&signal_array);
 	}
+	mutex_unlock(&entity->submit_lock);
 	pvr_sync_signal_array_cleanup(&signal_array);
 out_free_ops:
 	kvfree(sync_ops);

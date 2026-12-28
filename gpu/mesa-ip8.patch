@@ -1,8 +1,58 @@
+diff --git a/src/gallium/drivers/xdroid/xd_context.c b/src/gallium/drivers/xdroid/xd_context.c
+index 69557a7..6158c35 100644
+--- a/src/gallium/drivers/xdroid/xd_context.c
++++ b/src/gallium/drivers/xdroid/xd_context.c
+@@ -329,7 +329,7 @@ xd_texture_map(struct pipe_context *pctx, struct pipe_resource *pres, unsigned l
+    t->stride = res->stride;
+    t->layer_stride = (uintptr_t)res->stride * pres->height0;
+    *out = t;
+-   return (uint8_t *)res->bo->map + box->y * res->stride +
++   return (uint8_t *)res->bo->map + res->level_offset[0] + box->y * res->stride +
+           box->x * util_format_get_blocksize(pres->format);
+ }
+ 
+diff --git a/src/gallium/drivers/xdroid/xd_context.h b/src/gallium/drivers/xdroid/xd_context.h
+index 8dd4473..2e3777e 100644
+--- a/src/gallium/drivers/xdroid/xd_context.h
++++ b/src/gallium/drivers/xdroid/xd_context.h
+@@ -81,6 +81,8 @@ struct xd_context {
+    struct pipe_resource *target;    /* colour buffer 0 (the client's tile programs: the
+                                      * first bound one) */
+    unsigned target_level, target_layer; /* a texture's level and cube face */
++   struct pipe_resource *depth_only; /* a colour buffer of our own for passes with a depth
++                                      * buffer alone (shadow maps); target points at it */
+    bool clear;
+    uint32_t clear_rgba[4];
+    /* the colour buffers (x-droid kernel patch 0057: up to 8, any OpenGL ES
 diff --git a/src/gallium/drivers/xdroid/xd_draw.c b/src/gallium/drivers/xdroid/xd_draw.c
-index 8513d51..a3020bc 100644
+index 8513d51..cc9e603 100644
 --- a/src/gallium/drivers/xdroid/xd_draw.c
 +++ b/src/gallium/drivers/xdroid/xd_draw.c
-@@ -481,7 +481,7 @@ push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const stru
+@@ -421,7 +421,7 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+ 
+    for (unsigned i = 0; i < sh->nvariants; ++i)
+       if (!memcmp(&sh->variants[i].key, vl, sizeof(*vl)))
+-         return &sh->variants[i];
++         return sh->variants[i].code ? &sh->variants[i] : NULL;   /* (it did not compile) */
+    if (sh->nvariants == ARRAY_SIZE(sh->variants)) {
+       /* full: start over; the recorded draws keep the old code until the
+        * pass is submitted (retired buffers) */
+@@ -433,10 +433,12 @@ xd_gl_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh, const struct
+    nir_shader *nir = nir_shader_clone(NULL, sh->gl_nir);
+ 
+    xd_gl_prepare(nir, vl, NULL);
+-   if (!xd_compile_gfx(pctx, nir, false, false, NULL, &v->code, &size, &v->chunks))
+-      return NULL;
++   /* one that does not compile is kept too, without code: not tried on every draw */
++   v->code = NULL;
+    v->key = *vl;
+    sh->nvariants++;
++   if (!xd_compile_gfx(pctx, nir, false, false, NULL, &v->code, &size, &v->chunks))
++      return NULL;
+    return v;
+ }
+ 
+@@ -481,7 +483,7 @@ push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const stru
                uint8_t *data, unsigned *size, int *mem_ptr, uint32_t *mem_off)
  {
     const unsigned base = sh->ul.base;
@@ -11,7 +61,7 @@ index 8513d51..a3020bc 100644
  
     memset(data, 0, base);
     memcpy(data + base, cb->data, n);
-@@ -496,6 +496,44 @@ push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const stru
+@@ -496,6 +498,44 @@ push_uniforms(struct xd_context *ctx, const struct xd_gfx_shader *sh, const stru
     }
  }
  
@@ -56,7 +106,25 @@ index 8513d51..a3020bc 100644
  /* the pass reads this buffer at the address recorded now (a write to it
   * before the pass runs gets new storage: xd_buffer_map) */
  static void
-@@ -606,6 +644,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
+@@ -572,12 +612,14 @@ xd_gl_fs_variant(struct pipe_context *pctx, struct xd_gfx_shader *sh,
+       /* the start-of-program signal for the attachments it does not store
+        * (the kernel's programs: one target, f3) */
+       sh->fs_variants[i].fs58 = bk->rt_count ? xd_rt_fs58(stored_attachments(nir, bk)) : FS58[1];
+-      if (!xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, bk, &sh->fs_variants[i].code,
+-                          &size, &sh->fs_variants[i].chunks))
+-         return false;
++      sh->fs_variants[i].code = NULL;
+       sh->fs_variants[i].key = *bk;
+       sh->nfs_variants++;
++      xd_compile_gfx(pctx, nir, sh->reads_z, sh->reads_w, bk, &sh->fs_variants[i].code,
++                     &size, &sh->fs_variants[i].chunks);
+    }
++   if (!sh->fs_variants[i].code)   /* it did not compile: not tried on every draw */
++      return false;
+    *va = sh->fs_variants[i].code->va;
+    *chunks = sh->fs_variants[i].chunks;
+    *fs58 = sh->fs_variants[i].fs58;
+@@ -606,6 +648,7 @@ xd_create_gfx_state(struct pipe_context *pctx, const struct pipe_shader_state *c
         * gradients (an explicit-LOD sample), before the uniform layout
         * reserves the size its query reads */
        NIR_PASS(_, nir, nir_lower_tex, &(nir_lower_tex_options){ .lower_txd_cube_map = true });
@@ -64,7 +132,73 @@ index 8513d51..a3020bc 100644
        if (nir->info.stage == MESA_SHADER_VERTEX) {
           struct xd_vertex_layout all4;
           nir_shader *probe;
-@@ -1806,6 +1845,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+@@ -983,6 +1026,43 @@ xd_needs_client(const struct xd_context *ctx, unsigned nbound, unsigned samples)
+           (xd_resource((struct pipe_resource *)t)->twiddled && !xd_format_rt_twiddled(t->format));
+ }
+ 
++/*
++ * A pass with a depth buffer and no colour buffer (a shadow map): the render
++ * job wants a colour target, so it gets one byte per pixel of our own, as
++ * large as the depth buffer, cleared at the start and never read.
++ */
++static struct pipe_resource *
++xd_depth_only_target(struct pipe_context *pctx, const struct pipe_resource *zs)
++{
++   struct xd_context *ctx = xd_context(pctx);
++   struct pipe_resource *c = ctx->depth_only;
++
++   if (!c || c->width0 != zs->width0 || c->height0 != zs->height0) {
++      const struct pipe_resource templ = {
++         .target = PIPE_TEXTURE_2D,
++         .format = PIPE_FORMAT_R8_UNORM,
++         .width0 = zs->width0,
++         .height0 = zs->height0,
++         .depth0 = 1,
++         .array_size = 1,
++         .bind = PIPE_BIND_RENDER_TARGET,
++      };
++      struct pipe_resource *n = pctx->screen->resource_create(pctx->screen, &templ);
++
++      pipe_resource_reference(&ctx->depth_only, NULL);
++      ctx->depth_only = n;
++      if (!n)
++         mesa_loge("xdroid: no memory for a depth-only pass: its draws are dropped");
++   }
++   return ctx->depth_only;
++}
++
++static bool
++xd_is_depth_only(const struct xd_context *ctx)
++{
++   return ctx->target && ctx->target == ctx->depth_only;
++}
++
+ static void
+ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffer_state *fb)
+ {
+@@ -1074,6 +1154,9 @@ xd_set_framebuffer_state(struct pipe_context *pctx, const struct pipe_framebuffe
+          t = NULL;
+       }
+    }
++   if (!nbound && fb->zsbuf.texture && !xd_resource(fb->zsbuf.texture)->twiddled &&
++       fb->zsbuf.texture->nr_samples <= 1 && fb->zsbuf.nr_samples <= 1)
++      t = xd_depth_only_target(pctx, fb->zsbuf.texture);
+    util_copy_framebuffer_state(&ctx->fb_state, fb);
+    pipe_resource_reference(&ctx->target, t);
+    ctx->target_level = level;
+@@ -1546,7 +1629,10 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
+    unsigned fs_chunks = ctx->fs->chunks;
+    uint8_t fs58 = FS58[1];
+    struct xd_blend_key bk;
+-   const struct pipe_rt_blend_state *rb = ctx->blend ? &ctx->blend->rt[0] : NULL;
++   /* (nothing reads the colour of a depth-only pass: no blending, so a discard there
++    * stays the hardware's and keeps its depth out) */
++   const struct pipe_rt_blend_state *rb = ctx->blend && !xd_is_depth_only(ctx) ?
++                                             &ctx->blend->rt[0] : NULL;
+    bool translucent = ctx->fs && ctx->fs->reads_fb;
+ 
+    memset(&bk, 0, sizeof(bk));
+@@ -1806,6 +1892,8 @@ xd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info, unsign
                      &d.fcb.mem_ptr, &d.fcb.mem_off);
        push_ubos(ctx, ctx->vs, MESA_SHADER_VERTEX, &d.vcb.ubo_ptr, &d.vcb.ubo_off, &d.vcb.size);
        push_ubos(ctx, ctx->fs, MESA_SHADER_FRAGMENT, &d.fcb.ubo_ptr, &d.fcb.ubo_off, &d.fcb.size);
@@ -73,6 +207,44 @@ index 8513d51..a3020bc 100644
        /* gl_FrontFacing: the hardware's front (sr62 clear) is a clockwise
         * triangle as PPP_CTRL's cull mode 1 sees it, the one GL calls back
         * with counter-clockwise fronts (xd_create_rasterizer_state);
+@@ -2071,6 +2159,10 @@ xd_draw_flush(struct xd_context *ctx)
+       return;
+    if (!ctx->target)
+       goto out;
++   if (xd_is_depth_only(ctx)) {   /* never loaded */
++      ctx->clear = true;
++      memset(ctx->clear_rgba, 0, sizeof(ctx->clear_rgba));
++   }
+    rt = xd_resource(ctx->target);
+    W = u_minify(ctx->target->width0, ctx->target_level);
+    H = u_minify(ctx->target->height0, ctx->target_level);
+@@ -2379,7 +2471,7 @@ xd_draw_flush(struct xd_context *ctx)
+    {
+       struct xd_apple_render r = {
+          .stream_va = stream->va,
+-         .target_va = rt->bo->va,
++         .target_va = rt->bo->va + (rt->twiddled ? 0 : rt->level_offset[0]),
+          .width = W,
+          .height = H,
+          .stride_px = rt->stride / util_format_get_blocksize(ctx->target->format),
+@@ -2609,7 +2701,8 @@ xd_draw_flush(struct xd_context *ctx)
+                xd_tex_copy_box(rt, ctx->target_level, &box, px, W * bpp, false);
+             } else {
+                for (unsigned y = 0; y < H; ++y)
+-                  memcpy(px + (size_t)y * W * bpp, (uint8_t *)rt->bo->map + (size_t)y * rt->stride,
++                  memcpy(px + (size_t)y * W * bpp,
++                         (uint8_t *)rt->bo->map + rt->level_offset[0] + (size_t)y * rt->stride,
+                          W * bpp);
+             }
+             for (size_t i = (size_t)W * H; bpp == 1 && i-- > 0;) {
+@@ -3182,6 +3275,7 @@ xd_draw_fini(struct xd_context *ctx)
+    FREE(ctx->blit_ve);
+    util_unreference_framebuffer_state(&ctx->fb_state);
+    pipe_resource_reference(&ctx->target, NULL);
++   pipe_resource_reference(&ctx->depth_only, NULL);
+    for (unsigned i = 0; i < XD_MAX_RTS; ++i)
+       pipe_resource_reference(&ctx->cbuf[i].tex, NULL);
+    xd_rt_fini(ctx);
 diff --git a/src/gallium/drivers/xdroid/xd_gl.c b/src/gallium/drivers/xdroid/xd_gl.c
 index a81115a..40e12eb 100644
 --- a/src/gallium/drivers/xdroid/xd_gl.c
@@ -250,6 +422,21 @@ index c274304..e7743d3 100644
  
  /*
   * Transform feedback in the vertex shader (OpenGL ES 3.0 captures from
+diff --git a/src/gallium/drivers/xdroid/xd_rt.c b/src/gallium/drivers/xdroid/xd_rt.c
+index ee8e47d..b6c6896 100644
+--- a/src/gallium/drivers/xdroid/xd_rt.c
++++ b/src/gallium/drivers/xdroid/xd_rt.c
+@@ -229,8 +229,8 @@ target_va(const struct xd_rt_target *t)
+ {
+    const struct xd_resource *res = t->res;
+ 
+-   if (!res->twiddled)
+-      return res->bo->va;
++   if (!res->twiddled)   /* (a plane of an imported buffer may start inside it) */
++      return res->bo->va + res->level_offset[0];
+    return res->bo->va + res->level_offset[t->level] + (uint64_t)t->layer * res->layer_stride;
+ }
+ 
 diff --git a/src/gallium/drivers/xdroid/xd_screen.c b/src/gallium/drivers/xdroid/xd_screen.c
 index 23af95e..0402af1 100644
 --- a/src/gallium/drivers/xdroid/xd_screen.c
@@ -338,7 +525,7 @@ index 44fb32d..1ddd494 100644
        int ret = fallback_gralloc_get_yuv_info(gralloc, hnd, out);
        /*
 diff --git a/src/xdroid/compiler/xd_compile.c b/src/xdroid/compiler/xd_compile.c
-index 5386dc0..c73b720 100644
+index 5386dc0..8df8b5f 100644
 --- a/src/xdroid/compiler/xd_compile.c
 +++ b/src/xdroid/compiler/xd_compile.c
 @@ -530,7 +530,7 @@ xd_preprocess_nir_hook(nir_shader *nir, void (*after_io)(nir_shader *, void *),
@@ -360,7 +547,16 @@ index 5386dc0..c73b720 100644
        xd_coalesce(&s);
        xd_insert_waits(&s);
        if (debug) {
-@@ -644,7 +647,23 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+@@ -573,6 +576,8 @@ compile_scheduled(nir_shader *nir, struct xd_binary *out, FILE *debug)
+    util_dynarray_fini(&s.ins);
+    free(s.ssa_bits);
+    free(s.ssa_reg);
++   free(s.ssa_fixed);
++   free(s.ssa_min);
+    return ok;
+ }
+ 
+@@ -644,7 +649,23 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
      * leaving SSA, as nir_schedule requires. */
     const nir_schedule_options sched = {.threshold = 24};
     NIR_PASS(_, nir, nir_schedule, &sched);
@@ -385,7 +581,7 @@ index 5386dc0..c73b720 100644
  
     /* It spills: try the program's own order. The schedule can strand
      * values: Skia's perlin noise computed all 32 sample coordinates, then
-@@ -659,7 +678,7 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
+@@ -659,7 +680,7 @@ xd_compile_nir(nir_shader *nir, struct xd_binary *out, FILE *debug)
        again.code = NULL;
        if (debug)
           fprintf(debug, "-- it %s: the unscheduled order\n", ok ? "spills" : "does not fit");
@@ -781,3 +977,16 @@ index 2a5187d..9fbd3aa 100644
 +   free(f.def_at);
 +   free(f.dead);
 +}
+diff --git a/src/xdroid/compiler/xd_pack.c b/src/xdroid/compiler/xd_pack.c
+index 5b6246f..77ce7f2 100644
+--- a/src/xdroid/compiler/xd_pack.c
++++ b/src/xdroid/compiler/xd_pack.c
+@@ -15,7 +15,7 @@ put(struct util_dynarray *out, uint64_t raw, unsigned bytes)
+    memcpy(util_dynarray_grow_bytes(out, 1, bytes), &raw, bytes);
+ }
+ 
+-static bool ok;
++static _Thread_local bool ok;
+ 
+ #define check(cond)                                                            \
+    do {                                                                        \

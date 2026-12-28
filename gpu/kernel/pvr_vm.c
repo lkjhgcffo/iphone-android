@@ -110,8 +110,7 @@ dma_addr_t pvr_vm_get_page_table_root_addr(struct pvr_vm_context *vm_ctx)
  * no GEM objects. drm_gpuvm does not track the range: the caller keeps it
  * clear of GEM mappings and unmaps it with pvr_vm_unmap_contig() before the
  * context goes away. Mapped in pieces that do not cross 2 MiB of device
- * address, because pvr_mmu_op_context_create() sizes its page-table
- * preallocation from the offset into the sg table, not from the address.
+ * address. On an error nothing of the range stays mapped.
  *
  * Return: 0 on success, -%EINVAL for unaligned arguments, or any error from
  * sg_alloc_table(), pvr_mmu_op_context_create() or pvr_mmu_map().
@@ -119,6 +118,7 @@ dma_addr_t pvr_vm_get_page_table_root_addr(struct pvr_vm_context *vm_ctx)
 int pvr_vm_map_contig(struct pvr_vm_context *vm_ctx, u64 device_addr, dma_addr_t dma_addr,
 		      u64 size, u64 flags)
 {
+	const u64 start = device_addr;
 	int err = 0;
 
 	if ((device_addr | dma_addr | size) & ~PVR_DEVICE_PAGE_MASK)
@@ -136,7 +136,7 @@ int pvr_vm_map_contig(struct pvr_vm_context *vm_ctx, u64 device_addr, dma_addr_t
 		sg_dma_address(sgt.sgl) = dma_addr;
 		sg_dma_len(sgt.sgl) = chunk;
 
-		op_ctx = pvr_mmu_op_context_create(vm_ctx->mmu_ctx, &sgt, 0, chunk);
+		op_ctx = pvr_mmu_op_context_create(vm_ctx->mmu_ctx, &sgt, device_addr, 0, chunk);
 		err = PTR_ERR_OR_ZERO(op_ctx);
 		if (!err) {
 			mutex_lock(&vm_ctx->lock);
@@ -145,11 +145,15 @@ int pvr_vm_map_contig(struct pvr_vm_context *vm_ctx, u64 device_addr, dma_addr_t
 			pvr_mmu_op_context_destroy(op_ctx);
 		}
 		sg_free_table(&sgt);
+		if (err)
+			break;
 
 		device_addr += chunk;
 		dma_addr += chunk;
 		size -= chunk;
 	}
+	if (err && device_addr != start)
+		pvr_vm_unmap_contig(vm_ctx, start, device_addr - start);
 	return err;
 }
 
@@ -167,7 +171,7 @@ int pvr_vm_unmap_contig(struct pvr_vm_context *vm_ctx, u64 device_addr, u64 size
 	struct pvr_mmu_op_context *op_ctx;
 	int err;
 
-	op_ctx = pvr_mmu_op_context_create(vm_ctx->mmu_ctx, NULL, 0, 0);
+	op_ctx = pvr_mmu_op_context_create(vm_ctx->mmu_ctx, NULL, 0, 0, 0);
 	err = PTR_ERR_OR_ZERO(op_ctx);
 	if (err)
 		return err;
@@ -365,7 +369,8 @@ pvr_vm_bind_op_map_init(struct pvr_vm_bind_op *bind_op,
 		goto err_bind_op_fini;
 
 	bind_op->mmu_op_ctx =
-		pvr_mmu_op_context_create(vm_ctx->mmu_ctx, sgt, offset, size);
+		pvr_mmu_op_context_create(vm_ctx->mmu_ctx, sgt, device_addr,
+					  offset, size);
 	err = PTR_ERR_OR_ZERO(bind_op->mmu_op_ctx);
 	if (err) {
 		bind_op->mmu_op_ctx = NULL;
@@ -407,7 +412,7 @@ pvr_vm_bind_op_unmap_init(struct pvr_vm_bind_op *bind_op,
 	}
 
 	bind_op->mmu_op_ctx =
-		pvr_mmu_op_context_create(vm_ctx->mmu_ctx, NULL, 0, 0);
+		pvr_mmu_op_context_create(vm_ctx->mmu_ctx, NULL, 0, 0, 0);
 	err = PTR_ERR_OR_ZERO(bind_op->mmu_op_ctx);
 	if (err) {
 		bind_op->mmu_op_ctx = NULL;
@@ -507,6 +512,8 @@ pvr_vm_gpuva_unmap(struct drm_gpuva_op *op, void *op_ctx)
 static int
 pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 {
+	/* the split parts belong to the object of the mapping being split */
+	struct drm_gpuvm_bo *vm_bo = op->remap.unmap->va->vm_bo;
 	struct pvr_vm_bind_op *ctx = op_ctx;
 	u64 va_start = 0, va_range = 0;
 	int err;
@@ -522,14 +529,12 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 	drm_gpuva_remap(&ctx->prev_va->base, &ctx->next_va->base, &op->remap);
 
 	if (op->remap.prev) {
-		pvr_gem_object_get(gem_to_pvr_gem(ctx->prev_va->base.gem.obj));
-		drm_gpuva_link(&ctx->prev_va->base, ctx->gpuvm_bo);
+		drm_gpuva_link(&ctx->prev_va->base, vm_bo);
 		ctx->prev_va = NULL;
 	}
 
 	if (op->remap.next) {
-		pvr_gem_object_get(gem_to_pvr_gem(ctx->next_va->base.gem.obj));
-		drm_gpuva_link(&ctx->next_va->base, ctx->gpuvm_bo);
+		drm_gpuva_link(&ctx->next_va->base, vm_bo);
 		ctx->next_va = NULL;
 	}
 
